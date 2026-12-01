@@ -22,6 +22,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
     Params.setDefault(module, 'jfr_only', '0')
+    Params.setDefault(module, 'xcode_prepare_only', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
 
@@ -45,6 +46,18 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         if pmu not in ('0', '1') or (pmu == '1' and not self.paired):
             raise ValueError('hibernate_pmu requires paired_trace=1')
         self.pmu_arg = ' --pmu' if pmu == '1' else ''
+        prepare = Params.get(self.module, 'xcode_prepare_only')
+        self.xcode_prepare_only = prepare == '1'
+        if prepare not in ('0', '1') or (self.xcode_prepare_only and (self.paired or self.jfr_only)):
+            raise ValueError('xcode_prepare_only is a standalone preparation mode')
+        if self.xcode_prepare_only:
+            recorder = 'petclinic_instruments.py'
+            self._upload(os.path.join('scenarios', 'macos', self.module, self.resources, recorder),
+                         self.dut_exec_path, check_modified=False)
+            self._call(['/usr/bin/python3', f'"{self.dut_exec_path}/{recorder}" prepare-only'],
+                       fail_on_exception=False, timeout=7200)
+            super().setUp()
+            return
         if self.paired or self.jfr_only:
             if self.training_mode == '1' or self.collection_enabled == '0':
                 raise ValueError('JFR diagnostics require collection outside training')
@@ -92,6 +105,9 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.xcode_prepare_only:
+            logging.info('Xcode preparation completed; benchmark not requested.')
+            return
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             if self.jfr_only:

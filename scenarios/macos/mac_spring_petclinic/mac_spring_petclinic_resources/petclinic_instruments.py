@@ -27,7 +27,7 @@ def developer_dirs():
                                             *(str(p / 'Contents/Developer') for p in apps)])))
 
 
-def resolve(prepare):
+def resolve(prepare, preflight=False):
     dirs = developer_dirs()
     full = [d for d in dirs if (Path(d) / 'usr/bin/xcodebuild').is_file()
             and (Path(d).parent / 'Info.plist').is_file()]
@@ -35,6 +35,13 @@ def resolve(prepare):
         # Use the signed-in lab account. Never run a discovered Homebrew program as root.
         if os.geteuid() == 0:
             raise RuntimeError('Provision Xcode through MDM or run prep as the signed-in lab user')
+        if preflight:
+            print('No full Xcode found; checking existing noninteractive sudo authorization', flush=True)
+            status = subprocess.run(['/usr/bin/sudo', '-n', '-v'], stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=15)
+            if status.returncode:
+                raise RuntimeError('Cannot validate sudo noninteractively. No install attempted. '
+                                   'Provision full Xcode through lab management.')
         mas = shutil.which('mas')
         if not mas:
             brew = shutil.which('brew') or next((p for p in ('/opt/homebrew/bin/brew', '/usr/local/bin/brew')
@@ -141,17 +148,22 @@ def main(args):
     pmu = args[-1:] == ['--pmu']
     if pmu:
         args = args[:-1]
-    if sys.platform != 'darwin' or not (args == ['prepare'] or
+    preparing = args in (['prepare'], ['prepare-only'])
+    if sys.platform != 'darwin' or not (preparing or
             len(args) >= 3 and args[0] == 'record' and args[3:] in ([], ['--hibernate'])):
         raise ValueError('On macOS use prepare, or record RUNNER LOOP')
-    exe, env, instruments = resolve(args == ['prepare'])
+    exe, env, instruments = resolve(preparing, preflight=args == ['prepare-only'])
     if pmu:
         template = 'HOBL PetClinic PMU'
         if template not in (line.strip() for line in query([exe, 'list', 'templates'], env).splitlines()):
             raise RuntimeError(f'Missing {template} Instruments template (per-thread retired instructions and cycles)')
         instruments = ['--template', template]
     print(f"Instruments: {exe}; {' '.join(instruments)}", flush=True)
-    if args == ['prepare']:
+    if preparing:
+        if args == ['prepare-only']:
+            templates = query([exe, 'list', 'templates'], env).splitlines()
+            print('HOBL PetClinic PMU template listed:',
+                  any(t.strip() == 'HOBL PetClinic PMU' for t in templates), flush=True)
         return
     data = Path('/Users/Shared/hobl_data')
     name = 'petclinic-' + uuid.uuid4().hex

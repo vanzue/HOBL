@@ -14,6 +14,14 @@ spec.loader.exec_module(instruments)
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_prepare_only_stops_before_install_without_noninteractive_authorization(self):
+        with patch.object(instruments, 'developer_dirs', return_value=[]), \
+             patch.object(instruments.os, 'geteuid', return_value=501, create=True), \
+             patch.object(instruments.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaisesRegex(RuntimeError, 'No install attempted'):
+                instruments.resolve(True, preflight=True)
+            self.assertEqual([c.args[0] for c in run.call_args_list], [['/usr/bin/sudo', '-n', '-v']])
+
     def test_install_once_outside_record_and_require_both_instruments(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / 'Xcode.app/Contents'
@@ -35,7 +43,7 @@ class InstrumentsTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     instruments.resolve(False)
                 for prep in (True, True, False):
-                    _, _, flags = instruments.resolve(prep)
+                    _, _, flags = instruments.resolve(prep, preflight=prep)
                     self.assertEqual(flags, ['--template', 'File Activity', '--instrument', 'Time Profiler'])
                 self.assertEqual(sum('install' in call.args[0] for call in run.call_args_list), 1)
 
