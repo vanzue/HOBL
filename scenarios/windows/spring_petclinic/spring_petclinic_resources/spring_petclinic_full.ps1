@@ -1,7 +1,8 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
-    [Parameter(Mandatory)][ValidateSet('Prep','Run')][string]$Mode
+    [Parameter(Mandatory)][ValidateSet('Prep','Run')][string]$Mode,
+    [switch]$HibernateProbe
 )
 $ErrorActionPreference = 'Stop'
 $volume = [IO.DriveInfo]::new("${workspaceDrive}:\")
@@ -110,6 +111,7 @@ foreach ($phase in 'package','test') {
     if ($phase -eq 'package') { $argsMaven += '-DskipTests' }
     $argsMaven += $phase
     $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
+    if ($HibernateProbe -and $phase -eq 'test') { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.hibernateProbe=true' }
     $begin = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $duration = Measure-Command { & .\mvnw.cmd @argsMaven *> "$round\$phase.log" }
     $finish = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -120,7 +122,9 @@ foreach ($phase in 'package','test') {
 $env:JAVA_TOOL_OPTIONS = $stock
 $clocks | Set-Content "$probe\commands.csv"
 foreach ($role in 'package','test','fork') {
-    & $java -cp "$probe\classes" ReadPhases "$probe\$role.jfr" $role > "$probe\$role-spans.tsv"
+    $readArgs = @("$probe\$role.jfr", $role)
+    if ($HibernateProbe -and $role -eq 'fork') { $readArgs += '--hibernate' }
+    & $java -cp "$probe\classes" ReadPhases @readArgs > "$probe\$role-spans.tsv"
     Assert-Exit "Validating $role JFR"
 }
 $reports = @(Get-ChildItem "$src\target\surefire-reports\TEST-*.xml")

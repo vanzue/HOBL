@@ -130,3 +130,34 @@ explicit. Thread CPU and JFR park/monitor/I/O events can support an explanation;
 wall minus CPU is **not** proof of scheduler delay. No machine-wide kernel
 trace is started. Preserve the recordings when an unexplained wait needs
 OS scheduling evidence.
+
+### Hibernate root-cause experiment (Windows ReFS / macOS APFS)
+
+Use the existing `paired_trace=1` configuration on each platform. With its
+own scenario prefix, set `hibernate_probe=0` for the existing diagnostics
+and `hibernate_probe=1` for the added fork-only measurement. Alternate arms
+in matched rounds; keep JDK, JVM tiering, JaCoCo, tests and native profile
+unchanged. Compare package/test wall times in both arms before interpreting
+instrumented measurements. A bridge method is not a second `build()` call.
+
+The focus arm emits `hibernate-windows.tsv` (one time window per invocation,
+not an OS label), `hibernate-samples.tsv` (caller-thread samples within each
+window), and `fork-jit.tsv` (compilations and deoptimizations throughout the
+fork). Match calls by test/context and thread, not by ordinal alone. Use the
+raw fork JFR for compiler threads and overlapping GC, class loads and file
+events. No samples in a short window means unknown, not zero CPU. JIT
+completion time is not compile-queue wait or proof that a frame used that
+compiled version.
+
+For a separate native-counter run, set `hibernate_pmu=1` (default `0`).
+Windows requires ARM64 `InstructionRetired` and `CycleCount` sources
+(`xperf -pmcsources` on the DUT); the WPR profile requests both at context
+switches. On Mac, install an Instruments template named `HOBL PetClinic PMU`
+containing the existing CPU and File Activity instruments plus per-thread
+retired instructions and cycles. Both arms must use the same template.
+Opening a trace or finding a nonempty counter table is not acceptance:
+verify event definitions, units, thread attribution, privilege modes and
+multiplexing on both devices. Align native clocks to the JFR time windows,
+keep the same PID/TID, difference same-core snapshots only, and report
+boundary slices not fully inside a window separately. If attribution or
+coverage cannot be established, leave instructions/cycles/CPI unavailable.

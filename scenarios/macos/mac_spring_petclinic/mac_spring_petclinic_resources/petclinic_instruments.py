@@ -111,14 +111,17 @@ def capture(exe, env, instruments, path, command):
         lib.notify_cancel(token)
 
 
-def verify_tables(exe, env, trace, toc):
+def verify_tables(exe, env, trace, toc, pmu=False):
     schemas = {t.get('schema', '') for t in ET.parse(toc).iter('table')}
     verified = []
-    for label, candidates in (
+    checks = [
         ('CPU', sorted(s for s in schemas if s in ('time-profile', 'cpu-profile', 'time-sample'))),
         ('file I/O', sorted(s for s in schemas if 'file' in s and any(
             tag in s for tag in ('activ', 'access', 'operation', 'read', 'write', 'event', 'io')))),
-    ):
+    ]
+    if pmu:
+        checks.append(('PMU', sorted(s for s in schemas if 'counter' in s or 'pmc' in s)))
+    for label, candidates in checks:
         for schema in candidates:
             xpath = f'/trace-toc/run/data/table[@schema="{schema}"]'
             with tempfile.TemporaryFile() as output:
@@ -135,9 +138,18 @@ def verify_tables(exe, env, trace, toc):
 
 
 def main(args):
-    if sys.platform != 'darwin' or not (args == ['prepare'] or len(args) == 3 and args[0] == 'record'):
+    pmu = args[-1:] == ['--pmu']
+    if pmu:
+        args = args[:-1]
+    if sys.platform != 'darwin' or not (args == ['prepare'] or
+            len(args) >= 3 and args[0] == 'record' and args[3:] in ([], ['--hibernate'])):
         raise ValueError('On macOS use prepare, or record RUNNER LOOP')
     exe, env, instruments = resolve(args == ['prepare'])
+    if pmu:
+        template = 'HOBL PetClinic PMU'
+        if template not in (line.strip() for line in query([exe, 'list', 'templates'], env).splitlines()):
+            raise RuntimeError(f'Missing {template} Instruments template (per-thread retired instructions and cycles)')
+        instruments = ['--template', template]
     print(f"Instruments: {exe}; {' '.join(instruments)}", flush=True)
     if args == ['prepare']:
         return
@@ -145,12 +157,12 @@ def main(args):
     name = 'petclinic-' + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix=name) as tmp:
         trace = Path(tmp) / (name + '.trace')
-        capture(exe, env, instruments, trace, [sys.executable, args[1], args[2], '--phase-probe'])
+        capture(exe, env, instruments, trace, [sys.executable, args[1], args[2], '--phase-probe', *args[3:]])
         # Preserve bundle internals and long filenames when transferred by the Windows controller.
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, data / (name + '.trace.zip')], check=True)
         toc = data / (name + '.toc.xml')
         subprocess.run([exe, 'export', '--input', trace, '--toc', '--output', toc], env=env, check=True)
-        tables = verify_tables(exe, env, trace, toc)
+        tables = verify_tables(exe, env, trace, toc, pmu)
         (data / (name + '.tables.txt')).write_text('\n'.join(tables) + '\n')
 
 

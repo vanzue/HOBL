@@ -5,12 +5,14 @@ import hobl.phase.PhaseHook;
 import org.objectweb.asm.*;
 
 public final class PhaseAgent implements ClassFileTransformer, Opcodes {
+    private static final String HIBERNATE = "org.hibernate.boot.internal.SessionFactoryBuilderImpl";
     private final Map<String, Set<String>> methods = new HashMap<>();
     private void watch(String owner, String names) {
         methods.put(owner.replace('.', '/'), Set.of(names.split(" ")));
     }
     private PhaseAgent(boolean fork) {
         if (fork) {
+            if (Boolean.getBoolean("hobl.hibernateProbe")) watch(HIBERNATE, "build");
             watch("org.apache.maven.surefire.booter.ForkedBooter", "main run");
             watch("org.apache.maven.surefire.junitplatform.JUnitPlatformProvider", "invoke");
             watch("org.junit.platform.launcher.core.EngineDiscoveryOrchestrator", "discover");
@@ -66,6 +68,11 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                     .getLocation().toURI()).getParent();
             var dest = java.nio.file.Files.createFile(dir.resolve(role + ".jfr"));
             var recording = new jdk.jfr.Recording(jdk.jfr.Configuration.getConfiguration("profile"));
+            if (role.equals("fork") && Boolean.getBoolean("hobl.hibernateProbe")) {
+                recording.enable("jdk.Compilation").withoutThreshold();
+                recording.enable("jdk.Deoptimization").withStackTrace();
+                recording.enable("jdk.ExecutionSample").withPeriod(java.time.Duration.ofMillis(10));
+            }
             recording.enable("jdk.ClassLoad").withoutStackTrace();
             for (var io : List.of("jdk.FileRead", "jdk.FileWrite"))
                 recording.enable(io).withoutThreshold().withoutStackTrace();
@@ -84,6 +91,8 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
         reader.accept(new ClassVisitor(ASM9, writer) {
             public MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
                 var mv = super.visitMethod(access, name, desc, sig, ex);
+                if (owner.equals(HIBERNATE.replace('.', '/')) &&
+                    ((access & (ACC_BRIDGE | ACC_SYNTHETIC)) != 0 || !desc.startsWith("()"))) return mv;
                 if (!methods.get(owner).contains(name) || (access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) return mv;
                 return new MethodVisitor(ASM9, mv) {
                     final Label start = new Label(), end = new Label();

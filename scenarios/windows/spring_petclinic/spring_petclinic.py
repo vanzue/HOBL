@@ -21,6 +21,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
+    Params.setDefault(module, 'hibernate_probe', '0')
+    Params.setDefault(module, 'hibernate_pmu', '0')
     Params.setDefault(module, 'workspace_drive', '')
 
 
@@ -31,6 +33,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        focus = Params.get(self.module, 'hibernate_probe')
+        pmu = Params.get(self.module, 'hibernate_pmu')
+        if pmu not in ('0', '1') or (pmu == '1' and not self.paired):
+            raise ValueError('hibernate_pmu requires paired_trace=1')
+        if focus not in ('0', '1') or (focus == '1' and not self.paired):
+            raise ValueError('hibernate_probe must be 0 or 1 and requires paired_trace=1 when enabled')
         if self.paired:
             drive = Params.get(self.module, 'workspace_drive').upper()
             if drive not in ('E', 'E:'):
@@ -40,6 +48,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 raise ValueError('paired_trace requires collection in WPR file mode outside training')
             self.paired_runner = f'{self.dut_exec_path}\\spring_petclinic_full.ps1'
             self.paired_args = f'-workspaceDrive {drive[0]}'
+            if focus == '1':
+                self.paired_args += ' -HibernateProbe'
             self._upload(os.path.join('scenarios', 'windows', self.module, self.resources,
                                       'spring_petclinic_full.ps1'), self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
@@ -47,7 +57,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, timeout=3600)
             # Use HOBL's single WPR session; keep other requested providers.
             previous = Params.getCalculated('trace_providers')
-            Params.setCalculated('trace_providers', previous + ' petclinic_cpu_file.wprp')
+            providers = previous + ' petclinic_cpu_file.wprp'
+            if pmu == '1':
+                providers += ' petclinic_arm64_pmc.wprp'
+            Params.setCalculated('trace_providers', providers)
             try:
                 super().setUp()
             finally:

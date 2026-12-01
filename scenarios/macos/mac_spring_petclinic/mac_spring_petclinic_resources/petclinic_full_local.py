@@ -45,7 +45,7 @@ def timed(command, env, log, boundaries=None):
     return elapsed / 1e9
 
 
-def main(mode, phase_probe=False):
+def main(mode, phase_probe=False, hibernate=False):
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'Native Apple Silicon required')
     require(not any(os.environ.get(k) for k in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS',
                                                 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH')), 'Unexpected JVM/Maven overrides')
@@ -95,6 +95,8 @@ def main(mode, phase_probe=False):
         opts = env['JAVA_TOOL_OPTIONS'] + f' "-javaagent:{bundle}/phase-agent.jar=full:'
         build_env = dict(env, JAVA_TOOL_OPTIONS=opts + 'package"')
         test_env = dict(env, JAVA_TOOL_OPTIONS=opts + 'test"')
+        if hibernate:
+            test_env['JAVA_TOOL_OPTIONS'] += ' -Dhobl.hibernateProbe=true'
     boundaries = [] if phase_probe else None
     build = timed([wrapper, '-o', repo_arg, '-DskipTests', 'package'], build_env, folder / 'package.log', boundaries)
     test = timed([wrapper, '-o', repo_arg, 'test'], test_env, folder / 'test.log', boundaries)
@@ -112,7 +114,8 @@ def main(mode, phase_probe=False):
     if phase_probe:
         for role in ('package', 'test', 'fork'):
             with (bundle / (role + '-spans.tsv')).open('x') as out:
-                subprocess.run([java, '-cp', bundle / 'classes', 'ReadPhases', bundle / (role + '.jfr'), role],
+                extra = ['--hibernate'] if hibernate and role == 'fork' else []
+                subprocess.run([java, '-cp', bundle / 'classes', 'ReadPhases', bundle / (role + '.jfr'), role, *extra],
                                env=env, stdout=out, check=True)
         with zipfile.ZipFile(bundle / 'tests.zip', 'x', compression=zipfile.ZIP_DEFLATED) as archive:
             for report in reports:
@@ -136,6 +139,6 @@ def main(mode, phase_probe=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[2:] not in ([], ['--phase-probe']):
+    if sys.argv[2:] not in ([], ['--phase-probe'], ['--phase-probe', '--hibernate']):
         raise ValueError('Unexpected full-volume runner arguments')
-    main(sys.argv[1], bool(sys.argv[2:]))
+    main(sys.argv[1], bool(sys.argv[2:]), '--hibernate' in sys.argv[2:])

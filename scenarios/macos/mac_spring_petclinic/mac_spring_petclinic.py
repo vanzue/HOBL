@@ -21,6 +21,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
+    Params.setDefault(module, 'hibernate_probe', '0')
+    Params.setDefault(module, 'hibernate_pmu', '0')
 
 
     def setUp(self):
@@ -30,6 +32,14 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        focus = Params.get(self.module, 'hibernate_probe')
+        if focus not in ('0', '1') or (focus == '1' and not self.paired):
+            raise ValueError('hibernate_probe must be 0 or 1 and requires paired_trace=1 when enabled')
+        self.focus_arg = ' --hibernate' if focus == '1' else ''
+        pmu = Params.get(self.module, 'hibernate_pmu')
+        if pmu not in ('0', '1') or (pmu == '1' and not self.paired):
+            raise ValueError('hibernate_pmu requires paired_trace=1')
+        self.pmu_arg = ' --pmu' if pmu == '1' else ''
         if self.paired:
             if self.training_mode == '1' or self.collection_enabled == '0':
                 raise ValueError('paired_trace requires collection outside training')
@@ -39,7 +49,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             self.runner = f'{self.dut_exec_path}/petclinic_full_local.py'
             self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
-            self._call(['/usr/bin/python3', f'"{self.recorder}" prepare'], fail_on_exception=False, timeout=7200)
+            self._call(['/usr/bin/python3', f'"{self.recorder}" prepare{self.pmu_arg}'], fail_on_exception=False, timeout=7200)
             self._call(['/usr/bin/python3', f'"{self.runner}" prep'], fail_on_exception=False, timeout=3600)
             super().setUp()
             return
@@ -79,7 +89,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             if self.paired:
-                self._call(['/usr/bin/python3', f'"{self.recorder}" record "{self.runner}" {i + 1}'],
+                self._call(['/usr/bin/python3', f'"{self.recorder}" record "{self.runner}" {i + 1}{self.focus_arg}{self.pmu_arg}'],
                            fail_on_exception=False, timeout=3600)
                 continue
             self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False, timeout=3600)
