@@ -21,6 +21,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
+    Params.setDefault(module, 'jfr_only', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
 
@@ -32,24 +33,29 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        jfr = Params.get(self.module, 'jfr_only')
+        self.jfr_only = jfr == '1'
+        if jfr not in ('0', '1') or (self.jfr_only and self.paired):
+            raise ValueError('jfr_only must be 0 or 1 and cannot be combined with paired_trace')
         focus = Params.get(self.module, 'hibernate_probe')
-        if focus not in ('0', '1') or (focus == '1' and not self.paired):
-            raise ValueError('hibernate_probe must be 0 or 1 and requires paired_trace=1 when enabled')
+        if focus not in ('0', '1') or (focus == '1' and not (self.paired or self.jfr_only)):
+            raise ValueError('hibernate_probe must be 0 or 1 and requires paired_trace or jfr_only when enabled')
         self.focus_arg = ' --hibernate' if focus == '1' else ''
         pmu = Params.get(self.module, 'hibernate_pmu')
         if pmu not in ('0', '1') or (pmu == '1' and not self.paired):
             raise ValueError('hibernate_pmu requires paired_trace=1')
         self.pmu_arg = ' --pmu' if pmu == '1' else ''
-        if self.paired:
+        if self.paired or self.jfr_only:
             if self.training_mode == '1' or self.collection_enabled == '0':
-                raise ValueError('paired_trace requires collection outside training')
+                raise ValueError('JFR diagnostics require collection outside training')
             source = os.path.join('scenarios', 'macos', self.module, self.resources)
-            for name in ('petclinic_full_local.py', 'petclinic_instruments.py'):
-                self._upload(os.path.join(source, name), self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join(source, 'petclinic_full_local.py'), self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             self.runner = f'{self.dut_exec_path}/petclinic_full_local.py'
-            self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
-            self._call(['/usr/bin/python3', f'"{self.recorder}" prepare{self.pmu_arg}'], fail_on_exception=False, timeout=7200)
+            if self.paired:
+                self._upload(os.path.join(source, 'petclinic_instruments.py'), self.dut_exec_path, check_modified=False)
+                self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
+                self._call(['/usr/bin/python3', f'"{self.recorder}" prepare{self.pmu_arg}'], fail_on_exception=False, timeout=7200)
             self._call(['/usr/bin/python3', f'"{self.runner}" prep'], fail_on_exception=False, timeout=3600)
             super().setUp()
             return
@@ -88,6 +94,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.jfr_only:
+                self._call(['/usr/bin/python3', f'"{self.runner}" {i + 1} --phase-probe{self.focus_arg}'],
+                           fail_on_exception=False, timeout=3600)
+                continue
             if self.paired:
                 self._call(['/usr/bin/python3', f'"{self.recorder}" record "{self.runner}" {i + 1}{self.focus_arg}{self.pmu_arg}'],
                            fail_on_exception=False, timeout=3600)
