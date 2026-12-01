@@ -1,0 +1,64 @@
+package hobl.phase;
+
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
+import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import jdk.jfr.*;
+
+public final class PhaseHook {
+    @Name("hobl.Phase") @Label("PetClinic phase") @StackTrace(false)
+    public static final class Span extends Event {
+        public String operation, role, item;
+        public long id, parent;
+        @Timespan(Timespan.NANOSECONDS) public long threadCpu;
+        public boolean failed;
+    }
+
+    @Name("hobl.ClockAnchor") @StackTrace(false)
+    public static final class Anchor extends Event {
+        public String role, boundary;
+        public long pid, parentPid, epochMillis, monotonicNs, vmStartMillis, premainNs;
+    }
+
+    private static final ThreadMXBean cpu = ManagementFactory.getThreadMXBean();
+    private static String role;
+    private static long premainNs;
+    private static final AtomicBoolean first = new AtomicBoolean(true);
+    private static final class State {
+        long sequence;
+        final ArrayDeque<Span> stack = new ArrayDeque<>();
+    }
+    private static final ThreadLocal<State> states = ThreadLocal.withInitial(State::new);
+
+    public static void init(String processRole) {
+        role = processRole;
+        premainNs = System.nanoTime();
+        if (!cpu.isCurrentThreadCpuTimeSupported()) throw new IllegalStateException("Thread CPU unavailable");
+        if (!cpu.isThreadCpuTimeEnabled()) cpu.setThreadCpuTimeEnabled(true);
+        anchor("premain");
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> anchor("shutdown")));
+    }
+    private static void anchor(String boundary) {
+        var e = new Anchor();
+        e.role = role; e.boundary = boundary;
+        var p = ProcessHandle.current();
+        e.pid = p.pid(); e.parentPid = p.parent().map(ProcessHandle::pid).orElse(-1L); e.premainNs = premainNs;
+        e.vmStartMillis = ManagementFactory.getRuntimeMXBean().getStartTime();
+        e.epochMillis = System.currentTimeMillis(); e.monotonicNs = System.nanoTime();
+        e.commit();
+    }
+    public static void enter(String op, String item) {
+        if (first.get() && first.compareAndSet(true,false)) anchor("first-instrumented-entry");
+        if (op.contains("::main(")) anchor(op);
+        var s = states.get(); var e = new Span();
+        e.role = role; e.operation = op; e.item = item; e.id = ++s.sequence;
+        e.parent = s.stack.isEmpty() ? 0 : s.stack.peek().id;
+        s.stack.push(e); e.threadCpu = cpu.getCurrentThreadCpuTime(); e.begin();
+    }
+    public static void leave(boolean failed) {
+        var e = states.get().stack.pop(); e.end();
+        e.threadCpu = cpu.getCurrentThreadCpuTime() - e.threadCpu;
+        e.failed = failed; e.commit();
+    }
+}

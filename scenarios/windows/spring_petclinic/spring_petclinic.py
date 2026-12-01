@@ -20,6 +20,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'paired_trace', '0')
+    Params.setDefault(module, 'workspace_drive', '')
 
 
     def setUp(self):
@@ -28,6 +30,31 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
+        self.paired = Params.get(self.module, 'paired_trace') == '1'
+        if self.paired:
+            drive = Params.get(self.module, 'workspace_drive').upper()
+            if drive not in ('E', 'E:'):
+                raise ValueError('paired_trace requires workspace_drive=E (local ReFS)')
+            if (self.training_mode == '1' or self.collection_enabled == '0'
+                    or Params.get('global', 'trace_filemode') != '1'):
+                raise ValueError('paired_trace requires collection in WPR file mode outside training')
+            self.paired_runner = f'{self.dut_exec_path}\\spring_petclinic_full.ps1'
+            self.paired_args = f'-workspaceDrive {drive[0]}'
+            self._upload(os.path.join('scenarios', 'windows', self.module, self.resources,
+                                      'spring_petclinic_full.ps1'), self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
+            self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Prep'],
+                       fail_on_exception=False, timeout=3600)
+            # Use HOBL's single WPR session; keep other requested providers.
+            previous = Params.getCalculated('trace_providers')
+            Params.setCalculated('trace_providers', previous + ' petclinic_cpu_file.wprp')
+            try:
+                super().setUp()
+            finally:
+                Params.setCalculated('trace_providers', previous)
+            if not self.trace_started:
+                raise RuntimeError('PetClinic ETL recording did not start')
+            return
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
@@ -60,6 +87,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.paired:
+                self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Run'],
+                           fail_on_exception=False, timeout=3600)
+                continue
             args = f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"
             self._call(["pwsh", args], fail_on_exception=False, timeout=3600)
 

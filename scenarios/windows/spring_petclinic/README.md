@@ -1,5 +1,54 @@
 # Spring PetClinic Build & Test Workload
 
+## Paired Java + native diagnostic (one workload invocation per DUT)
+
+Use the same HOBL **commit** on both controllers. Keep the two existing lab
+profiles, studies and power settings. Replace the workload overrides (do not
+mix this with historical `phase_probe`, `native_trace`, or A/B settings):
+
+| Platform | Workload overrides |
+|---|---|
+| Windows | `spring_petclinic:paired_trace=1 spring_petclinic:workspace_drive=E spring_petclinic:loops=1 global:iterations=1 global:trace_filemode=1 global:tools="+power_mode" power_mode:mode="best performance"` |
+| macOS | `mac_spring_petclinic:paired_trace=1 mac_spring_petclinic:loops=1 global:iterations=1` |
+
+Paired mode pins the **19862** source revision (`6feeae0`), uses stock JaCoCo and
+records separate package/test/fork JFRs. Command wall times cover offline
+`package -DskipTests` and `test` only. Prep, clean, probe compilation, native
+recorder startup/finalization, reporting and archiving are outside the timers.
+Recording/probe overhead *during* the workload is included.
+
+Windows requires a ready E: ReFS volume, Microsoft JDK 25 and Git; it creates
+an isolated source checkout, JDK, Git, Maven wrapper/repository, home and temp
+on that volume. It checks actual fork properties and writes `placement.txt`.
+The scenario adds `petclinic_cpu_file.wprp` to the framework's existing WPR
+session (CPU stacks, scheduler, disk and **named file reads/writes**); no extra
+`etl_trace` tool is needed. The ETL is saved in the normal result directory.
+
+Mac requires local APFS, Git and Microsoft ARM64 JDK 25. **Before measurement**
+it discovers full Xcode, completes necessary first-launch setup, or installs
+Xcode once through the signed-in lab account's `mas` (existing Homebrew if
+needed). Already usable Xcode is never reinstalled or upgraded. The account
+must have acquired Xcode and be authorized for unattended installation and
+Instruments recording; otherwise use an MDM-provisioned Xcode. No automatic
+license acceptance, global `xcode-select` change, or fallback to an untraced run.
+It captures CPU and File Activity in the *same* `.trace`, checks both tables
+have rows, then archives the trace bundle, TOC and verified schema names.
+
+After both workloads finish, validate the actual archives on a Windows host
+with `xperf` on PATH (each path is the corresponding `Power` workload Run Dir):
+
+```powershell
+python utilities\petclinic\verify_paired.py --windows $winDir --windows-plan $winId --mac $macDir --mac-plan $macId
+```
+
+Use `commands.csv` and the per-role span PIDs/OS thread IDs for attribution.
+Each JVM also exports named reads/writes (path, bytes, UTC time, latency,
+PID and OS thread) to `*-file-io.tsv`. These Java-level operations include
+cache hits and are not counts of physical disk I/O.
+Check the matching JVMs' named file operations in WPA/Instruments rather than
+treating system-wide bytes as PetClinic traffic. One instrumented pair is not
+a throughput baseline or a statistically established platform delta.
+
 Builds and tests the [Spring PetClinic](https://github.com/spring-projects/spring-petclinic)
 Spring Boot sample app with Maven (`mvnw`), pinned to the historical `500158f` revision
 that includes `PetClinicConcurrencyTests`. This diagnostic worktree always records Maven and Surefire JFRs.

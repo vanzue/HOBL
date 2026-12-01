@@ -1,0 +1,4 @@
+Manifest-Version: 1.0
+Premain-Class: PhaseAgent
+Boot-Class-Path: phase-hook.jar
+Class-Path: asm.jar

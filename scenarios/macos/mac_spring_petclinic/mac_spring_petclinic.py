@@ -20,6 +20,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'paired_trace', '0')
 
 
     def setUp(self):
@@ -28,6 +29,20 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
+        self.paired = Params.get(self.module, 'paired_trace') == '1'
+        if self.paired:
+            if self.training_mode == '1' or self.collection_enabled == '0':
+                raise ValueError('paired_trace requires collection outside training')
+            source = os.path.join('scenarios', 'macos', self.module, self.resources)
+            for name in ('petclinic_full_local.py', 'petclinic_instruments.py'):
+                self._upload(os.path.join(source, name), self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
+            self.runner = f'{self.dut_exec_path}/petclinic_full_local.py'
+            self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
+            self._call(['/usr/bin/python3', f'"{self.recorder}" prepare'], fail_on_exception=False, timeout=7200)
+            self._call(['/usr/bin/python3', f'"{self.runner}" prep'], fail_on_exception=False, timeout=3600)
+            super().setUp()
+            return
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
@@ -63,6 +78,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
+            if self.paired:
+                self._call(['/usr/bin/python3', f'"{self.recorder}" record "{self.runner}" {i + 1}'],
+                           fail_on_exception=False, timeout=3600)
+                continue
             self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False, timeout=3600)
 
 
