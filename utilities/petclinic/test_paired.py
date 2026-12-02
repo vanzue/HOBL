@@ -68,6 +68,35 @@ class WindowsPmuTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'clock uncertainty'):
             windows.measure(t, sources, 41, r.start, r.end, 'first', alternate=[(r.start+1, r.end+1)])
 
+    def test_build_clock_error_is_local_but_first_build_still_gates_job(self):
+        t, sources, _ = self.fixture()
+        t.offset = 0
+        t.runs[41] = [Run(13, 41, n, n+100, (10, 20), (1010, 520)) for n in (10, 210)]
+        calls, clocks = [], []
+        for i, r in enumerate(t.runs[41], 1):
+            calls.append(dict(pid='10', os_tid='41', span_id=str(i), wall_ns=10000, thread_cpu_ns=10000,
+                              start_utc=f'1601-01-01T00:00:00.{r.start:07d}Z',
+                              end_utc=f'1601-01-01T00:00:00.{r.end:07d}Z'))
+            clocks.append(dict(span_id=str(i), os_tid='41', start_ticks=r.start, duration_ticks=100, min_offset=0))
+        for bad in (1, 0):
+            with self.subTest(bad_call=bad+1), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                cross_checks = [dict(c, max_offset=int(i == bad)) for i, c in enumerate(clocks)]
+                if bad == 0:
+                    with self.assertRaisesRegex(ValueError, 'clock uncertainty'):
+                        windows.petclinic(t, sources, calls[::-1], cross_checks, out)
+                else:
+                    windows.petclinic(t, sources, calls[::-1], cross_checks, out)
+                rows = windows.read(out / 'hibernate-pmu.tsv', '\t')
+                self.assertEqual([r['span_id'] for r in rows], ['1', '2'])
+                self.assertEqual((rows[1-bad]['instructions'], rows[1-bad]['cpi'], rows[1-bad]['coverage_pass']),
+                                 ('1000', '0.5', 'True'))
+                self.assertEqual((rows[bad]['instructions'], rows[bad]['cpi'], rows[bad]['coverage_pass']),
+                                 ('', '', 'False'))
+                self.assertIn('clock uncertainty', rows[bad]['error'])
+                self.assertEqual([r['window'] for r in windows.read(out / 'hibernate-intervals.tsv', '\t')],
+                                 [f'build-{2-bad}'])
+
 
 class InstrumentsTests(unittest.TestCase):
     def test_pmu_recorder_targets_announced_fork_and_releases_only_when_ready(self):

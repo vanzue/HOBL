@@ -197,6 +197,8 @@ commands/session listings, per-core cutoffs, and interval decisions are retained
 The first build must cover at least 90% of both scheduled and JFR thread CPU;
 the second build has its own row and does not invalidate the first. Even a pass
 reports counts only for the covered time; effective GHz is cycles/covered time.
+A call whose clock or scheduler cross-check fails keeps its own JFR row and
+`error` message, with unavailable PMU counts left blank.
 
 Replay either stage on a 64-bit Windows host, using its job result directory:
 

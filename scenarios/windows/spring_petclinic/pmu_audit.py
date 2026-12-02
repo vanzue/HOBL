@@ -24,13 +24,20 @@ def write(path, rows):
         writer.writerows(rows)
 
 
-def filetime(s):
-    whole, fraction = re.fullmatch(r'(.{19})(?:\.(\d{1,9}))?Z', s).groups()
+def utc_ns(s):
+    match = re.fullmatch(r'(.{19})(?:\.(\d{1,9}))?Z', s)
+    if not match:
+        raise ValueError(f'Invalid JFR UTC timestamp: {s}')
+    whole, fraction = match.groups()
     delta = datetime.fromisoformat(whole) - datetime(1601, 1, 1)
-    ns = int((fraction or '').ljust(9, '0'))
-    if ns % 100:
+    return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((fraction or '').ljust(9, '0'))
+
+
+def filetime(s):
+    ticks, remainder = divmod(utc_ns(s), 100)
+    if remainder:
         raise ValueError(f'JFR endpoint not on a Windows QPC tick: {s}')
-    return (delta.days * 86400 + delta.seconds) * 10_000_000 + ns // 100
+    return ticks
 
 
 def membership(runs, lo, hi):
@@ -140,27 +147,45 @@ def canary(trace, sources, blocks, folder):
 
 def petclinic(trace, sources, windows, clocks, folder):
     rows, ledger = [], []
-    if len(windows) != 2 or len(clocks) != 2:
-        raise ValueError('Expected two separate JFR build windows and clock cross-checks')
-    for i, w in enumerate(sorted(windows, key=lambda x: filetime(x['start_utc'])), 1):
-        lo, hi = [filetime(w[key]) - trace.offset for key in ('start_utc', 'end_utc')]
-        c, = [c for c in clocks if (c['span_id'], c['os_tid']) == (w['span_id'], w['os_tid'])]
-        if hi-lo != int(c['duration_ticks']) or (hi-lo)*100 != int(w['wall_ns']):
-            raise ValueError('JFR duration inconsistent with QPC')
-        alts = [(int(c['start_ticks']) + int(c[key]), int(c['start_ticks']) + int(c[key]) + hi-lo)
-                for key in ('min_offset', 'max_offset')]
-        row, entries = measure(trace, sources, int(w['os_tid']), lo, hi, f'build-{i}', alternate=alts)
-        cpu_ms = int(w['thread_cpu_ns'])/1e6
-        row.update(call=i, span_id=w['span_id'], pid=w['pid'], start_utc=w['start_utc'], end_utc=w['end_utc'],
-                   jfr_cpu_ms=cpu_ms, jfr_coverage_pct=100*row['covered_ms']/cpu_ms if cpu_ms else None)
-        row['coverage_pass'] = min(row['jfr_coverage_pct'] or 0, row['scheduled_coverage_pct'] or 0) >= 90
+    if len(windows) != 2:
+        raise ValueError('Expected two separate JFR build windows')
+    for i, w in enumerate(sorted(windows, key=lambda x: utc_ns(x['start_utc'])), 1):
+        row = dict.fromkeys(('window tid start_qpc end_qpc wall_ms scheduled_ms covered_ms scheduled_coverage_pct '
+                             'accepted boundaries excluded instructions cycles cpi instructions_per_covered_ms '
+                             'cycles_per_covered_ms effective_ghz').split())
+        row.update(window=f'build-{i}', tid=w['os_tid'], call=i, span_id=w['span_id'], pid=w['pid'],
+                   start_utc=w['start_utc'], end_utc=w['end_utc'], jfr_cpu_ms=None, jfr_coverage_pct=None,
+                   coverage_pass=False, error='')
+        try:
+            row['wall_ms'] = int(w['wall_ns'])/1e6
+            row['jfr_cpu_ms'] = cpu_ms = int(w['thread_cpu_ns'])/1e6
+            lo, hi = [filetime(w[key]) - trace.offset for key in ('start_utc', 'end_utc')]
+            matches = [c for c in clocks if (c['span_id'], c['os_tid']) == (w['span_id'], w['os_tid'])]
+            if len(matches) != 1:
+                raise ValueError(f'Expected one clock cross-check, found {len(matches)}')
+            c = matches[0]
+            if hi-lo != int(c['duration_ticks']) or (hi-lo)*100 != int(w['wall_ns']):
+                raise ValueError('JFR duration inconsistent with QPC')
+            alts = [(int(c['start_ticks']) + int(c[key]), int(c['start_ticks']) + int(c[key]) + hi-lo)
+                    for key in ('min_offset', 'max_offset')]
+            metrics, entries = measure(trace, sources, int(w['os_tid']), lo, hi, row['window'], alternate=alts)
+        except ValueError as exc:
+            row['error'] = str(exc)
+        else:
+            row.update(metrics)
+            row['jfr_coverage_pct'] = 100*row['covered_ms']/cpu_ms if cpu_ms else None
+            row['coverage_pass'] = min(row['jfr_coverage_pct'] or 0, row['scheduled_coverage_pct'] or 0) >= 90
+            if not row['coverage_pass']:
+                row['error'] = 'insufficient valid coverage'
+            ledger.extend(entries)
         rows.append(row)
-        ledger.extend(entries)
     write(folder / 'hibernate-pmu.tsv', rows)
     if ledger:
         write(folder / 'hibernate-intervals.tsv', ledger)
+    else:
+        (folder / 'hibernate-intervals.tsv').unlink(missing_ok=True)
     if not rows[0]['coverage_pass']:
-        raise ValueError('First build has insufficient valid coverage; see hibernate-pmu.tsv (partial counts only)')
+        raise ValueError(f"First build: {rows[0]['error']}; see hibernate-pmu.tsv")
 
 
 def audit(result, stage):
