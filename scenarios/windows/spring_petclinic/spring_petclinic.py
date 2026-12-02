@@ -14,18 +14,22 @@ from datetime import datetime
 class SpringPetClinic(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
-    prep_version = "8"
+    prep_version = "9"
     resources = module + "_resources"
 
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'wrapper_shell', 'powershell')
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.wrapper_shell = Params.get(self.module, 'wrapper_shell')
+        if self.wrapper_shell not in ('powershell', 'pwsh'):
+            raise ValueError('wrapper_shell must be powershell or pwsh')
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -40,7 +44,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
             try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1"], fail_on_exception=False, timeout=3600)
+                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1"], timeout=3600)
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
@@ -53,7 +57,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"], fail_on_exception=False)
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time} -wrapperShell {self.wrapper_shell}"])
 
 
     def tearDown(self):

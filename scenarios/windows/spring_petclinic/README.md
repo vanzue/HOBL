@@ -12,6 +12,17 @@ Maven developer inner-loop benchmark.
   `6feeae0f13e0e258eedc99832416b42bb13779b1` to `<drive>\spring-petclinic`
 - Pre-populates a local Maven cache so builds run fully offline
 
+## Windows wrapper A/B
+
+Set `spring_petclinic:wrapper_shell=powershell` (baseline, default) or
+`spring_petclinic:wrapper_shell=pwsh` (PowerShell 7). Prep stages the
+[pinned experimental wrapper](https://github.com/yeelam-gordon/spring-petclinic/pull/2)
+separately from the PetClinic checkout, verifies its checksum and uses the
+project's Maven 3.9.11 distribution settings. Both arms use that same wrapper
+from the project working directory. Alternate arms on the same prepared DUT;
+switching arms does not re-run prep. A missing requested shell fails the run
+rather than labeling a fallback as PowerShell 7. The CSV records `wrapper_shell`.
+
 ## Run it standalone (Windows)
 
 ```powershell

@@ -117,10 +117,16 @@ if (Test-Path $javaExe) {
 }
 
 "-- Cloning git repo" | log
-Set-Location "$scriptDrive\"
-git clone https://github.com/spring-projects/spring-petclinic.git
+$project = "$scriptDrive\spring-petclinic"
+if (!(Test-Path -LiteralPath $project)) {
+    git clone https://github.com/spring-projects/spring-petclinic.git $project
+    check($LASTEXITCODE)
+}
+Set-Location -LiteralPath $project -ErrorAction Stop
 "-- Checking out a specific version of spring pet clinic to ensure consistent version" | log
 git checkout 6feeae0f13e0e258eedc99832416b42bb13779b1
+check($LASTEXITCODE)
+& "$PSScriptRoot\Install-PetClinicWrapper.ps1" -Project $project -Destination "$PSScriptRoot\experiment-wrapper"
 
 "-- Setting up Maven local repository" | log
 if (Test-Path "$scriptDrive\temp\m2-spring-petclinic") {

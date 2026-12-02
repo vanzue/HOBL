@@ -3,7 +3,8 @@
 
 param(
     [string]$logFile = "",
-    [string]$startTime = (Get-Date).ToString("o")
+    [string]$startTime = (Get-Date).ToString("o"),
+    [ValidateSet('powershell','pwsh')][string]$wrapperShell = 'powershell'
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -116,7 +117,15 @@ if ($javaHome -and (Test-Path $javaHome)) {
     Exit 1
 }
 
-Set-Location "$scriptDrive\spring-petclinic"
+Set-Location "$scriptDrive\spring-petclinic" -ErrorAction Stop
+$wrapper = "$PSScriptRoot\experiment-wrapper\mvnw.cmd"
+if (!(Test-Path -LiteralPath $wrapper -PathType Leaf)) {
+    throw " ERROR - Missing experiment wrapper at $wrapper; re-run prep."
+}
+$shell = Get-Command "$wrapperShell.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (!$shell) { throw " ERROR - Requested wrapper shell $wrapperShell.exe not found on PATH." }
+$env:MVNW_PREFER_PWSH = if ($wrapperShell -eq 'pwsh') { 'true' } else { 'false' }
+"Maven wrapper shell: $($shell.Source)" | log
 
 # ============================================================================
 # Clean phase (not timed)
@@ -129,7 +138,7 @@ Set-Location "$scriptDrive\spring-petclinic"
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean *> $mavenCleanLog
+& $wrapper "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
@@ -144,7 +153,7 @@ $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuff
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" package *> $mavenBuildLog
+    & $wrapper -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" package *> $mavenBuildLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
@@ -165,7 +174,7 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" test *> $mavenTestLog
+    & $wrapper -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" test *> $mavenTestLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
@@ -200,6 +209,7 @@ $metricsContent = @(
     "build_time,$buildTime"
     "test_time,$testTime"
     "architecture,$logSuffix"
+    "wrapper_shell,$wrapperShell"
 )
 $metricsContent | Set-Content $resultsFile -Encoding UTF8
 "Metrics saved to: $resultsFile" | log
