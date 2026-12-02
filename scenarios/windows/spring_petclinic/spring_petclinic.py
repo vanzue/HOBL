@@ -14,7 +14,7 @@ from datetime import datetime
 class SpringPetClinic(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
-    prep_version = "9"
+    prep_version = "10-wrapper-ab"
     resources = module + "_resources"
 
 
@@ -31,15 +31,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if self.wrapper_shell not in ('powershell', 'pwsh'):
             raise ValueError('wrapper_shell must be powershell or pwsh')
 
-        self.target = f"{self.dut_exec_path}\\{self.resources}"
+        experiment_root = os.path.join(self.dut_exec_path, "petclinic-wrapper-ab")
+        self.target = os.path.join(experiment_root, self.resources)
 
         # Test if already set up
-        if self.checkPrepStatus([self.module + self.prep_version]):
+        if (self.checkPrepStatus([self.module + self.prep_version])
+                or not self._check_remote_file_exists(os.path.join(self.target, "experiment-wrapper", "mvnw.cmd"))):
             logging.info("Preparing for first use.")
 
             # Copy over resources to DUT
             logging.info(f"Uploading test files to {self.target}")
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", self.dut_exec_path)
+            self._remote_make_dir(experiment_root)
+            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}", experiment_root)
 
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")

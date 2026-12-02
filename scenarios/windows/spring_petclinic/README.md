@@ -9,7 +9,7 @@ Maven developer inner-loop benchmark.
 
 - winget: Microsoft OpenJDK 25, Git
 - Clones `spring-projects/spring-petclinic` @ commit
-  `6feeae0f13e0e258eedc99832416b42bb13779b1` to `<drive>\spring-petclinic`
+  `6feeae0f13e0e258eedc99832416b42bb13779b1` in the experiment's private DUT resource directory
 - Pre-populates a local Maven cache so builds run fully offline
 
 ## Windows wrapper A/B

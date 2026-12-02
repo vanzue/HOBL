@@ -117,7 +117,7 @@ if (Test-Path $javaExe) {
 }
 
 "-- Cloning git repo" | log
-$project = "$scriptDrive\spring-petclinic"
+$project = Join-Path $PSScriptRoot 'spring-petclinic'
 if (!(Test-Path -LiteralPath $project)) {
     git clone https://github.com/spring-projects/spring-petclinic.git $project
     check($LASTEXITCODE)
@@ -129,21 +129,21 @@ check($LASTEXITCODE)
 & "$PSScriptRoot\Install-PetClinicWrapper.ps1" -Project $project -Destination "$PSScriptRoot\experiment-wrapper"
 
 "-- Setting up Maven local repository" | log
-if (Test-Path "$scriptDrive\temp\m2-spring-petclinic") {
-    Remove-Item -Path "$scriptDrive\temp\m2-spring-petclinic" -Recurse -Force
-    "Removed existing Maven repository" | log
-}
-mkdir "$scriptDrive\temp\m2-spring-petclinic"
-"Created fresh Maven repository directory" | log
+$repo = Join-Path $PSScriptRoot 'm2-repository'
+New-Item -ItemType Directory -Force -Path $repo -ErrorAction Stop | Out-Null
+"Using experiment Maven repository: $repo" | log
 
 "-- Verify repo" | log
-Set-Location "$scriptDrive\spring-petclinic"
 "-- Warming Maven cache online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" dependency:go-offline
+$warmLog = "$scriptDrive\hobl_data\spring_petclinic_maven_warm.log"
+"-- Maven warmup output: $warmLog" | log
+.\mvnw.cmd "-Dmaven.repo.local=$repo" "-DskipTests" dependency:go-offline *> $warmLog
 check($LASTEXITCODE)
 
 "-- Verifying repo online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean verify
+$verifyLog = "$scriptDrive\hobl_data\spring_petclinic_maven_verify.log"
+"-- Maven verification output: $verifyLog" | log
+.\mvnw.cmd "-Dmaven.repo.local=$repo" clean verify *> $verifyLog
 check($LASTEXITCODE)
 
 "-- spring_petclinic prep completed" | log

@@ -117,7 +117,8 @@ if ($javaHome -and (Test-Path $javaHome)) {
     Exit 1
 }
 
-Set-Location "$scriptDrive\spring-petclinic" -ErrorAction Stop
+Set-Location (Join-Path $PSScriptRoot 'spring-petclinic') -ErrorAction Stop
+$repo = Join-Path $PSScriptRoot 'm2-repository'
 $wrapper = "$PSScriptRoot\experiment-wrapper\mvnw.cmd"
 if (!(Test-Path -LiteralPath $wrapper -PathType Leaf)) {
     throw " ERROR - Missing experiment wrapper at $wrapper; re-run prep."
@@ -138,7 +139,7 @@ $env:MVNW_PREFER_PWSH = if ($wrapperShell -eq 'pwsh') { 'true' } else { 'false' 
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-& $wrapper "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean *> $mavenCleanLog
+& $wrapper "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
@@ -153,10 +154,10 @@ $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuff
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
-    & $wrapper -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" package *> $mavenBuildLog
+    & $wrapper -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
 }
 if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
+    " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
 
@@ -174,10 +175,10 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
-    & $wrapper -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" test *> $mavenTestLog
+    & $wrapper -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
 }
 if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
+    " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
 Write-RunPhaseMarker "phase.run_test.end"
