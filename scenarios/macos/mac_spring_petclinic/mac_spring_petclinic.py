@@ -73,6 +73,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             self.runner = f'{self.dut_exec_path}/petclinic_full_local.py'
             if self.paired:
+                if pmu == '1':
+                    self._upload(os.path.join(source, 'petclinic_pmu.py'), self.dut_exec_path, check_modified=False)
                 self._upload(os.path.join(source, 'petclinic_instruments.py'), self.dut_exec_path, check_modified=False)
                 self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
                 self._call(['/usr/bin/python3', f'"{self.recorder}" prepare{self.pmu_arg}'], fail_on_exception=False, timeout=7200)

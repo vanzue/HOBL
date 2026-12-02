@@ -152,9 +152,15 @@ compiled version.
 For a separate native-counter run, set `hibernate_pmu=1` (default `0`).
 Windows requires ARM64 `InstructionRetired` and `CycleCount` sources
 (`xperf -pmcsources` on the DUT); the WPR profile requests both at context
-switches. On Mac, install an Instruments template named `HOBL PetClinic PMU`
-containing the existing CPU and File Activity instruments plus per-thread
-retired instructions and cycles. Both arms must use the same template.
+switches. On Mac, the paired recorder uses the built-in `CPU Counters` template
+with CPU profiling and File Activity. With `hibernate_probe=1`, the caller
+records its Darwin kernel TID before entering the timed method (HotSpot's
+Mach port is not an Instruments TID). `hibernate-pmu.tsv` contains the
+instructions, cycles and covered on-CPU nanoseconds from complete same-core
+switch pairs for that fork PID and kernel TID. Intervals touching either
+boundary within the trace clock's 1 ms timestamp margin are counted separately
+and excluded, not prorated. Compare covered time to the JFR thread CPU time
+before interpreting totals. Use identical recording settings across Mac arms.
 Opening a trace or finding a nonempty counter table is not acceptance:
 verify event definitions, units, thread attribution, privilege modes and
 multiplexing on both devices. Align native clocks to the JFR time windows,

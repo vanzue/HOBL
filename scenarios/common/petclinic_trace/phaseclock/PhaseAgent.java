@@ -109,6 +109,8 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                             mv.visitVarInsn(ALOAD,0);
                             mv.visitMethodInsn(INVOKEVIRTUAL,owner,"getUniqueId","()Lorg/junit/platform/engine/UniqueId;",false);
                             mv.visitMethodInsn(INVOKEVIRTUAL,"org/junit/platform/engine/UniqueId","toString","()Ljava/lang/String;",false);
+                        } else if (owner.equals(HIBERNATE.replace('.', '/')) && Boolean.getBoolean("hobl.macPmu")) {
+                            mv.visitMethodInsn(INVOKESTATIC,"hobl/phase/PhaseHook","macKernelTid","()Ljava/lang/String;",false);
                         } else mv.visitLdcInsn("");
                         mv.visitMethodInsn(INVOKESTATIC,"hobl/phase/PhaseHook","enter","(Ljava/lang/String;Ljava/lang/String;)V",false);
                         mv.visitLabel(start);

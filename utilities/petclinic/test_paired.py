@@ -11,9 +11,32 @@ path = (Path(__file__).resolve().parents[2] / 'scenarios/macos/mac_spring_petcli
 spec = importlib.util.spec_from_file_location('instruments', path)
 instruments = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(instruments)
+spec = importlib.util.spec_from_file_location('pmu', path.with_name('petclinic_pmu.py'))
+pmu = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pmu)
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_pmu_slices_use_kernel_tid_and_exclude_edges_and_migrations(self):
+        def row(sub, ms, core, tid, ins, cyc):
+            return (f'<row><core>{core}</core><event-time>{ms * 1000000}</event-time>'
+                    f'<thread id="t{ms}"><process id="p{ms}"><pid>9</pid></process><tid>{tid}</tid></thread>'
+                    f'<kdebug-class>12</kdebug-class><kdebug-code>1</kdebug-code><kdebug-subclass>{sub}</kdebug-subclass>'
+                    f'<kdebug-arg>{ins}</kdebug-arg><kdebug-arg>{cyc}</kdebug-arg></row>')
+        events = [(5, 1, 0, 40, 100, 100), (1, 4, 0, 40, 200, 300),
+                  (5, 5, 0, 40, 201, 309), (1, 8, 0, 40, 301, 509),
+                  (5, 9, 0, 40, 400, 600), (1, 10, 1, 40, 510, 750),
+                  (5, 11, 0, 17, 1000, 2000), (1, 12, 0, 17, 1200, 2400)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml = root / 'rows.xml'
+            xml.write_text('<rows>' + ''.join(row(*e) for e in events) + '</rows>')
+            w = dict(pid=9, os_tid=17, kernel_tid=40, start_utc='1970-01-01T00:00:00.002000001Z',
+                     end_utc='1970-01-01T00:00:00.015Z')
+            pmu.counter_windows(xml, 0, [w], root / 'out.tsv')
+            self.assertEqual((w['cycles'], w['instructions'], w['covered_ns'], w['boundary_intervals']),
+                             (200, 100, 3000000, 1))
+
     def test_pmu_smoke_exports_discovered_counter_table_without_custom_template(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

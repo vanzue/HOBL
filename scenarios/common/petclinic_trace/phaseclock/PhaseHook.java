@@ -2,6 +2,7 @@ package hobl.phase;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.lang.foreign.*;
 import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import jdk.jfr.*;
@@ -55,6 +56,20 @@ public final class PhaseHook {
         e.role = role; e.operation = op; e.item = item; e.id = ++s.sequence;
         e.parent = s.stack.isEmpty() ? 0 : s.stack.peek().id;
         s.stack.push(e); e.threadCpu = cpu.getCurrentThreadCpuTime(); e.begin();
+    }
+    // Darwin's Instruments TID is not the task-local Mach port used by HotSpot.
+    public static String macKernelTid() {
+        try (var arena = Arena.ofConfined()) {
+            var linker = Linker.nativeLinker();
+            var fn = linker.downcallHandle(linker.defaultLookup().find("pthread_threadid_np").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            var id = arena.allocate(ValueLayout.JAVA_LONG);
+            if ((int)fn.invokeExact(MemorySegment.NULL, id) != 0 || id.get(ValueLayout.JAVA_LONG, 0) <= 0)
+                throw new IllegalStateException("Missing Darwin kernel thread ID");
+            return "mac_tid=" + id.get(ValueLayout.JAVA_LONG, 0);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Cannot identify Hibernate caller for Instruments", t);
+        }
     }
     public static void leave(boolean failed) {
         var e = states.get().stack.pop(); e.end();

@@ -45,7 +45,7 @@ def timed(command, env, log, boundaries=None):
     return elapsed / 1e9
 
 
-def main(mode, phase_probe=False, hibernate=False):
+def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'Native Apple Silicon required')
     require(not any(os.environ.get(k) for k in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS',
                                                 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH')), 'Unexpected JVM/Maven overrides')
@@ -97,6 +97,8 @@ def main(mode, phase_probe=False, hibernate=False):
         test_env = dict(env, JAVA_TOOL_OPTIONS=opts + 'test"')
         if hibernate:
             test_env['JAVA_TOOL_OPTIONS'] += ' -Dhobl.hibernateProbe=true'
+        if mac_pmu:
+            test_env['JAVA_TOOL_OPTIONS'] += ' --enable-native-access=ALL-UNNAMED -Dhobl.macPmu=true'
     boundaries = [] if phase_probe else None
     build = timed([wrapper, '-o', repo_arg, '-DskipTests', 'package'], build_env, folder / 'package.log', boundaries)
     test = timed([wrapper, '-o', repo_arg, 'test'], test_env, folder / 'test.log', boundaries)
@@ -139,6 +141,7 @@ def main(mode, phase_probe=False, hibernate=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[2:] not in ([], ['--phase-probe'], ['--phase-probe', '--hibernate']):
+    if sys.argv[2:] not in ([], ['--phase-probe'], ['--phase-probe', '--hibernate'],
+                            ['--phase-probe', '--hibernate', '--mac-pmu']):
         raise ValueError('Unexpected full-volume runner arguments')
-    main(sys.argv[1], bool(sys.argv[2:]), '--hibernate' in sys.argv[2:])
+    main(sys.argv[1], bool(sys.argv[2:]), '--hibernate' in sys.argv[2:], '--mac-pmu' in sys.argv[2:])

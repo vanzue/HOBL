@@ -1,5 +1,6 @@
 """Prepare Instruments outside measurement; record CPU and named file I/O in one pass."""
 import ctypes
+import csv
 import os
 from pathlib import Path
 import shutil
@@ -186,26 +187,47 @@ def main(args):
         raise ValueError('On macOS use prepare, or record RUNNER LOOP')
     exe, env, instruments = resolve(preparing, preflight=args == ['prepare-only'])
     if pmu:
-        template = 'HOBL PetClinic PMU'
+        template = 'CPU Counters'
         if template not in (line.strip() for line in query([exe, 'list', 'templates'], env).splitlines()):
-            raise RuntimeError(f'Missing {template} Instruments template (per-thread retired instructions and cycles)')
-        instruments = ['--template', template]
+            raise RuntimeError(f'Missing built-in {template} Instruments template')
+        # Preserve the paired CPU and file activity instruments when changing the base template.
+        instruments = ['--template', template, '--instrument', instruments[1], '--instrument', instruments[3]]
     print(f"Instruments: {exe}; {' '.join(instruments)}", flush=True)
     if preparing:
         if args == ['prepare-only']:
             templates = query([exe, 'list', 'templates'], env).splitlines()
-            print('HOBL PetClinic PMU template listed:',
-                  any(t.strip() == 'HOBL PetClinic PMU' for t in templates), flush=True)
+            print('Built-in CPU Counters template listed:',
+                  any(t.strip() == 'CPU Counters' for t in templates), flush=True)
         return
     data = Path('/Users/Shared/hobl_data')
     name = 'petclinic-' + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix=name) as tmp:
         trace = Path(tmp) / (name + '.trace')
-        capture(exe, env, instruments, trace, [sys.executable, args[1], args[2], '--phase-probe', *args[3:]])
+        focus_pmu = pmu and '--hibernate' in args[3:]
+        pattern = f'round-{int(args[2])}-*/phaseclock-*/hibernate-windows.tsv'
+        existing = set(data.glob(pattern)) if focus_pmu else set()
+        capture(exe, env, instruments, trace, [sys.executable, args[1], args[2], '--phase-probe', *args[3:],
+                                                *(['--mac-pmu'] if focus_pmu else [])])
         # Preserve bundle internals and long filenames when transferred by the Windows controller.
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, data / (name + '.trace.zip')], check=True)
         toc = data / (name + '.toc.xml')
         subprocess.run([exe, 'export', '--input', trace, '--toc', '--output', toc], env=env, check=True)
+        if focus_pmu:
+            from petclinic_pmu import counter_windows, utc_ns
+            windows_file, = set(data.glob(pattern)) - existing
+            with windows_file.open() as stream:
+                windows = list(csv.DictReader(stream, delimiter='\t'))
+            with windows_file.with_name('fork-spans.tsv').open() as stream:
+                tids = {(r['pid'], r['os_tid'], r['id']): int(r['item'][8:])
+                        for r in csv.DictReader(stream, delimiter='\t') if r['item'].startswith('mac_tid=')}
+            for w in windows:
+                w['kernel_tid'] = tids[w['pid'], w['os_tid'], w['span_id']]
+            raw = Path(tmp) / 'switches.xml'
+            subprocess.run([exe, 'export', '--input', trace, '--xpath',
+                            '/trace-toc/run/data/table[@schema="kdebug-counters-with-kdebug-sample"]',
+                            '--output', raw], env=env, check=True, timeout=600)
+            counter_windows(raw, utc_ns(ET.parse(toc).findtext('.//start-date')), windows,
+                            windows_file.with_name('hibernate-pmu.tsv'))
         tables = verify_tables(exe, env, trace, toc, pmu)
         (data / (name + '.tables.txt')).write_text('\n'.join(tables) + '\n')
 
