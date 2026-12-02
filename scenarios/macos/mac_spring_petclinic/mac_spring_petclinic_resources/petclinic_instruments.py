@@ -144,7 +144,39 @@ def verify_tables(exe, env, trace, toc, pmu=False):
     return verified
 
 
+def pmu_smoke(java, data):
+    if not java.is_file():
+        raise RuntimeError(f'Missing PetClinic JDK: {java}')
+    exe = query(['/usr/bin/xcrun', '--find', 'xctrace'])
+    if not exe or 'CPU Counters' not in {t.strip() for t in query([exe, 'list', 'templates']).splitlines()}:
+        raise RuntimeError('Built-in CPU Counters template unavailable to the HOBL account')
+    out = data / ('pmu-smoke-' + uuid.uuid4().hex)
+    out.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp) / 'java.trace'
+        subprocess.run([exe, 'record', '--no-prompt', '--template', 'CPU Counters', '--output', trace,
+                        '--launch', '--', java, '-Xshare:off', '-Xcomp', '-version'], check=True, timeout=120)
+        subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, out / 'java.trace.zip'],
+                       check=True, timeout=120)
+        toc = out / 'toc.xml'
+        subprocess.run([exe, 'export', '--input', trace, '--toc', '--output', toc], check=True, timeout=120)
+        schemas = sorted({t.attrib['schema'] for t in ET.parse(toc).iter('table') if t.get('schema')})
+        if not schemas:
+            raise RuntimeError('CPU Counters trace exported no table schemas')
+        for i, schema in enumerate(schemas):
+            if any(k in schema.lower() for k in ('counter', 'pmc', 'cpc', 'cycle', 'instruction')):
+                subprocess.run([exe, 'export', '--input', trace, '--xpath',
+                                f'/trace-toc/run/data/table[@schema="{schema}"]',
+                                '--output', out / f'table-{i}.xml'], check=True, timeout=120)
+        print('CPU Counters discovery only; inspect exported rows before attributing counts to threads. '
+              'Schemas: ' + ', '.join(schemas), flush=True)
+
+
 def main(args):
+    if sys.platform == 'darwin' and args == ['pmu-smoke']:
+        pmu_smoke(Path(__file__).resolve().parent / 'petclinic-full-main-6feeae0/jdk/bin/java',
+                  Path('/Users/Shared/hobl_data'))
+        return
     pmu = args[-1:] == ['--pmu']
     if pmu:
         args = args[:-1]

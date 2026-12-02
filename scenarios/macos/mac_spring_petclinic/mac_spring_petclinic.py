@@ -23,6 +23,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'paired_trace', '0')
     Params.setDefault(module, 'jfr_only', '0')
     Params.setDefault(module, 'xcode_prepare_only', '0')
+    Params.setDefault(module, 'pmu_smoke', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
 
@@ -50,12 +51,18 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         self.xcode_prepare_only = prepare == '1'
         if prepare not in ('0', '1') or (self.xcode_prepare_only and (self.paired or self.jfr_only)):
             raise ValueError('xcode_prepare_only is a standalone preparation mode')
-        if self.xcode_prepare_only:
+        smoke = Params.get(self.module, 'pmu_smoke')
+        self.pmu_smoke = smoke == '1'
+        if smoke not in ('0', '1') or (self.pmu_smoke and (self.xcode_prepare_only or self.paired or self.jfr_only)):
+            raise ValueError('pmu_smoke is a standalone diagnostic mode')
+        if self.xcode_prepare_only or self.pmu_smoke:
             recorder = 'petclinic_instruments.py'
             self._upload(os.path.join('scenarios', 'macos', self.module, self.resources, recorder),
                          self.dut_exec_path, check_modified=False)
-            self._call(['/usr/bin/python3', f'"{self.dut_exec_path}/{recorder}" prepare-only'],
-                       fail_on_exception=False, timeout=7200)
+            self.recorder = f'{self.dut_exec_path}/{recorder}'
+            if self.xcode_prepare_only:
+                self._call(['/usr/bin/python3', f'"{self.recorder}" prepare-only'],
+                           fail_on_exception=False, timeout=7200)
             super().setUp()
             return
         if self.paired or self.jfr_only:
@@ -105,6 +112,9 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.pmu_smoke:
+            self._call(['/usr/bin/python3', f'"{self.recorder}" pmu-smoke'], fail_on_exception=False, timeout=900)
+            return
         if self.xcode_prepare_only:
             logging.info('Xcode preparation completed; benchmark not requested.')
             return

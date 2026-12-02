@@ -14,6 +14,25 @@ spec.loader.exec_module(instruments)
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_pmu_smoke_exports_discovered_counter_table_without_custom_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            java = root / 'java'
+            java.touch()
+            def execute(cmd, **kwargs):
+                if 'record' in cmd:
+                    self.assertIn('CPU Counters', cmd)
+                    self.assertIn(java, cmd)
+                elif '--toc' in cmd:
+                    cmd[-1].write_text('<toc><table schema="pmc-event"/><table schema="process"/></toc>')
+                elif '--xpath' in cmd:
+                    self.assertIn('[@schema="pmc-event"]', cmd[cmd.index('--xpath') + 1])
+                    cmd[-1].write_text('<data><row/></data>')
+            with patch.object(instruments, 'query', side_effect=['xctrace', 'CPU Counters']), \
+                 patch.object(instruments.subprocess, 'run', side_effect=execute):
+                instruments.pmu_smoke(java, root)
+            self.assertEqual(len(list(root.rglob('table-*.xml'))), 1)
+
     def test_prepare_only_stops_before_install_without_noninteractive_authorization(self):
         with patch.object(instruments, 'developer_dirs', return_value=[]), \
              patch.object(instruments.os, 'geteuid', return_value=501, create=True), \
