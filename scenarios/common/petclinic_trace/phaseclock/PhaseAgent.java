@@ -64,6 +64,16 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                     .getInputArguments().stream().noneMatch(s -> s.startsWith("-javaagent:") &&
                     s.contains("org.jacoco.agent-0.8.13-runtime.jar")))
                 throw new IllegalStateException("Actual test fork missing baseline JaCoCo");
+            if (role.equals("fork") && Boolean.getBoolean("hobl.macPmu") && System.getenv("HOBL_PMU_GATE") != null) {
+                var gate = java.nio.file.Path.of(System.getenv("HOBL_PMU_GATE"));
+                java.nio.file.Files.createFile(gate.resolve("fork-" + ProcessHandle.current().pid()));
+                long deadline = System.nanoTime() + 120_000_000_000L;
+                while (!java.nio.file.Files.exists(gate.resolve("ready"))) {
+                    if (System.nanoTime() >= deadline || java.nio.file.Files.exists(gate.resolve("abort")))
+                        throw new IllegalStateException("Instruments did not attach to Surefire fork");
+                    Thread.sleep(25);
+                }
+            }
             var dir = java.nio.file.Path.of(PhaseAgent.class.getProtectionDomain().getCodeSource()
                     .getLocation().toURI()).getParent();
             var dest = java.nio.file.Files.createFile(dir.resolve(role + ".jfr"));

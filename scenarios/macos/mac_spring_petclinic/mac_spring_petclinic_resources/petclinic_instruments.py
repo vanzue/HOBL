@@ -91,16 +91,29 @@ def resolve(prepare, preflight=False, pmu=False):
                        'Verify lab App Store authorization, first-launch setup and Instruments permissions.')
 
 
-def capture(exe, env, instruments, path, command):
+def capture(exe, env, instruments, path, command, gate=None):
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
     notice = 'hobl.petclinic.' + uuid.uuid4().hex
     token, state = ctypes.c_int(), ctypes.c_int()
     if lib.notify_register_check(notice.encode(), ctypes.byref(token)):
         raise RuntimeError('Cannot register Instruments readiness notification')
+    runner = None
     try:
         if lib.notify_check(token, ctypes.byref(state)):
             raise RuntimeError('Cannot prime Instruments readiness notification')
-        rec = subprocess.Popen([exe, 'record', '--no-prompt', *instruments, '--all-processes',
+        target = ['--all-processes']
+        if gate:
+            runner = subprocess.Popen(command, env=dict(os.environ, HOBL_PMU_GATE=str(gate)))
+            deadline = time.monotonic() + 600
+            while not (markers := list(gate.glob('fork-*'))):
+                if runner.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError('No Surefire fork announced before recorder attach')
+                time.sleep(0.1)
+            marker, = markers
+            pid = int(marker.name.removeprefix('fork-'))
+            print(f'Attaching CPU Counters to Surefire PID {pid}', flush=True)
+            target = ['--attach', str(pid)]
+        rec = subprocess.Popen([exe, 'record', '--no-prompt', *instruments, *target,
                                 '--output', path, '--notify-tracing-started', notice], env=env)
         try:
             deadline = time.monotonic() + 90
@@ -112,9 +125,17 @@ def capture(exe, env, instruments, path, command):
                 time.sleep(0.1)
             else:
                 raise RuntimeError('Instruments did not start; workload not launched')
-            subprocess.run(command, check=True)
-            if rec.poll() is not None:
-                raise RuntimeError('Recording ended before workload completion')
+            if gate:
+                (gate / 'ready').touch()
+                if runner.wait(timeout=1800):
+                    raise RuntimeError('PetClinic runner failed after recorder attach')
+                # The target JVM normally exits before the runner exports its JFR.
+                if rec.poll() not in (0, None):
+                    raise RuntimeError(f'Attached recorder exited with {rec.returncode}')
+            else:
+                subprocess.run(command, check=True)
+                if rec.poll() is not None:
+                    raise RuntimeError('Recording ended before workload completion')
         finally:
             if rec.poll() is None:
                 rec.send_signal(signal.SIGINT)
@@ -126,6 +147,13 @@ def capture(exe, env, instruments, path, command):
                     raise RuntimeError('Instruments did not finalize trace')
     finally:
         lib.notify_cancel(token)
+        if gate and runner and runner.poll() is None:
+            (gate / 'abort').touch()
+            try:
+                runner.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                runner.terminate()
+                runner.wait(timeout=15)
 
 
 def verify_tables(exe, env, trace, toc, pmu=False):
@@ -208,7 +236,8 @@ def main(args):
         pattern = f'round-{int(args[2])}-*/phaseclock-*/hibernate-windows.tsv'
         existing = set(data.glob(pattern)) if focus_pmu else set()
         capture(exe, env, instruments, trace, [sys.executable, args[1], args[2], '--phase-probe', *args[3:],
-                                                *(['--mac-pmu'] if focus_pmu else [])])
+                                                *(['--mac-pmu'] if focus_pmu else [])],
+                gate=Path(tmp) if focus_pmu else None)
         # Preserve bundle internals and long filenames when transferred by the Windows controller.
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, data / (name + '.trace.zip')], check=True)
         toc = data / (name + '.toc.xml')

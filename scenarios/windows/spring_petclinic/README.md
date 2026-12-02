@@ -156,7 +156,10 @@ switches. On Mac, the paired recorder uses the built-in `CPU Counters` template
 alone; File Activity is a separate template used by non-PMU paired runs.
 With `hibernate_probe=1`, the caller
 records its Darwin kernel TID before entering the timed method (HotSpot's
-Mach port is not an Instruments TID). `hibernate-pmu.tsv` contains the
+Mach port is not an Instruments TID). The Surefire JVM waits in premain
+until Instruments attaches to its PID; system-wide CPU Counters omits the
+switch-in events required for these deltas. The Maven test wall time includes
+the attach delay and is not a baseline measurement. `hibernate-pmu.tsv` contains the
 instructions, cycles and covered on-CPU nanoseconds from complete same-core
 switch pairs for that fork PID and kernel TID. Intervals touching either
 boundary within the trace clock's 1 ms timestamp margin are counted separately

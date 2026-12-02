@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 path = (Path(__file__).resolve().parents[2] / 'scenarios/macos/mac_spring_petclinic/'
@@ -17,6 +17,35 @@ spec.loader.exec_module(pmu)
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_pmu_recorder_targets_announced_fork_and_releases_only_when_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = Path(tmp)
+            runner, recorder, lib = Mock(), Mock(), Mock()
+            runner.poll.return_value = None
+            def finish(timeout):
+                self.assertTrue((gate / 'ready').exists())
+                runner.poll.return_value = 0
+                return 0
+            runner.wait.side_effect = finish
+            recorder.poll.side_effect = [None, 0, 0]
+            lib.notify_register_check.return_value = 0
+            def notify(token, state):
+                state._obj.value = 1
+                return 0
+            lib.notify_check.side_effect = notify
+            def launch(cmd, env):
+                if cmd == ['runner']:
+                    Path(env['HOBL_PMU_GATE'], 'fork-1234').touch()
+                    return runner
+                self.assertEqual(cmd[cmd.index('--attach') + 1], '1234')
+                self.assertNotIn('--all-processes', cmd)
+                self.assertFalse((gate / 'ready').exists())
+                return recorder
+            with patch.object(instruments.ctypes, 'CDLL', return_value=lib), \
+                 patch.object(instruments.subprocess, 'Popen', side_effect=launch):
+                instruments.capture('xctrace', {}, ['--template', 'CPU Counters'],
+                                    gate / 'test.trace', ['runner'], gate)
+
     def test_pmu_uses_counter_template_without_file_or_profiler_instruments(self):
         with tempfile.TemporaryDirectory() as tmp:
             dev = Path(tmp) / 'Contents/Developer'
