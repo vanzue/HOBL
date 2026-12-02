@@ -13,11 +13,12 @@ def utc_ns(value):
     return sec * 1_000_000_000 + int((fraction or '').ljust(9, '0'))
 
 
-def counter_windows(xml, origin, windows, output):
+def counter_windows(xml, origin, windows, output, intervals_file=None):
     # xctrace's exported UTC start-date has millisecond precision.
     margin = 1_000_000
     windows = sorted(windows, key=lambda w: utc_ns(w['start_utc']))
     targets = {}
+    accepted = []
     for w in windows:
         key = int(w['pid']), int(w['kernel_tid'])
         targets.setdefault(key, []).append((w, utc_ns(w['start_utc']) - origin, utc_ns(w['end_utc']) - origin))
@@ -72,10 +73,22 @@ def counter_windows(xml, origin, windows, output):
                         w['covered_ns'] += t - start
                         w['instructions'] += ins - before_ins
                         w['cycles'] += cyc - before_cyc
+                        if intervals_file is not None:
+                            accepted.append((w['pid'], w['kernel_tid'], w['span_id'], core, origin+start,
+                                             origin+t, ins-before_ins, cyc-before_cyc))
         parents[-1].remove(el)
     with output.open('x', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(windows[0]), delimiter='\t')
         writer.writeheader()
+        if intervals_file is not None:
+            for w in windows:
+                if not w['intervals']:
+                    w['instructions'] = w['cycles'] = None
         writer.writerows(windows)
+    if intervals_file is not None:
+        with intervals_file.open('x', newline='') as stream:
+            ledger = csv.writer(stream, delimiter='\t')
+            ledger.writerow(('pid', 'kernel_tid', 'span_id', 'core', 'start_utc_ns', 'end_utc_ns', 'instructions', 'cycles'))
+            ledger.writerows(accepted)
     if not windows[0]['instructions']:
         raise RuntimeError('No attributable instructions inside first Hibernate window')

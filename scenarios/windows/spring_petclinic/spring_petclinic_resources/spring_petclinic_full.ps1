@@ -3,9 +3,17 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
     [Parameter(Mandatory)][ValidateSet('Prep','Run')][string]$Mode,
     [switch]$HibernateProbe,
-    [switch]$ValidatedPmu
+    [switch]$ValidatedPmu,
+    [switch]$Attribution
 )
 $ErrorActionPreference = 'Stop'
+$round = $null
+trap {
+    if ($Attribution -and $round -and !(Test-Path -LiteralPath (Join-Path $data (Split-Path -Leaf $round)))) {
+        Copy-Item -LiteralPath $round -Destination $data -Recurse -ErrorAction Continue
+    }
+    break
+}
 $volume = [IO.DriveInfo]::new("${workspaceDrive}:\")
 if (!$volume.IsReady -or $volume.DriveType -ne 'Fixed' -or $volume.DriveFormat -ne 'ReFS') {
     throw " ERROR - Expected a ready local ReFS volume at $workspaceDrive"
@@ -46,6 +54,9 @@ foreach ($key in 'MAVEN_OPTS','MAVEN_ARGS','JAVA_TOOL_OPTIONS','_JAVA_OPTIONS','
 }
 $jdk = Get-PairedJdk $root $pin $isPrep
 if ($isPrep) {
+    if ($Attribution) {
+        & "$PSScriptRoot\build-jitmap.ps1" -Jdk $jdk -Source "$PSScriptRoot\phaseclock\jit-map.c" -OutputDirectory "$root\jit-tools"
+    }
     if (!(Test-Path -LiteralPath "$git\cmd\git.exe")) {
         $gitRoot = Split-Path (Split-Path (Get-Command git.exe -CommandType Application).Source)
         if (!(Test-Path "$gitRoot\cmd\git.exe")) { throw " ERROR - Git installation not found: $gitRoot" }
@@ -94,15 +105,20 @@ $java = "$jdk\bin\java.exe"
 Assert-Exit 'Offline clean'
 & $java "$tools\BuildPhaseBundle.java" $tools $repo $probe
 Assert-Exit 'Building phase agent'
+if ($Attribution) { Copy-Item -LiteralPath "$root\jit-tools\hobl_jitmap.dll" -Destination $probe }
 $stock = $env:JAVA_TOOL_OPTIONS
 $times = [ordered]@{}
 $clocks = @('phase,start_utc_ms,end_utc_ms,wall_ns')
 foreach ($phase in 'package','test') {
     $argsMaven = @('-o', $repoArg)
+    if ($Attribution -and $phase -eq 'test') { $argsMaven += '-Dsurefire.runOrder=alphabetical' }
     if ($phase -eq 'package') { $argsMaven += '-DskipTests' }
     $argsMaven += $phase
     $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
     if ($HibernateProbe -and $phase -eq 'test') { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.hibernateProbe=true' }
+    if ($Attribution -and $phase -eq 'test') {
+        $env:JAVA_TOOL_OPTIONS += ' --enable-native-access=ALL-UNNAMED ' + ((Get-Content -LiteralPath "$tools\attribution.options") -join ' ')
+    }
     $begin = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $duration = Measure-Command { & .\mvnw.cmd @argsMaven *> "$round\$phase.log" }
     $finish = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -116,6 +132,7 @@ foreach ($role in 'package','test','fork') {
     $readArgs = @("$probe\$role.jfr", $role)
     if ($HibernateProbe -and $role -eq 'fork') {
         $readArgs += $(if ($ValidatedPmu) { '--windows-pmu' } else { '--hibernate' })
+        if ($Attribution) { $readArgs += '--attribution' }
     }
     & $java -cp "$probe\classes" ReadPhases @readArgs > "$probe\$role-spans.tsv"
     Assert-Exit "Validating $role JFR"
@@ -124,8 +141,13 @@ $reports = @(Get-ChildItem "$src\target\surefire-reports\TEST-*.xml")
 if (!$reports.Count -or !(Select-String -Quiet -LiteralPath "$round\test.log" -Pattern 'Tests run: 56, Failures: 0, Errors: 0, Skipped: 2') -or
     (Get-Item "$src\target\jacoco.exec").Length -le 0) { throw ' ERROR - Test/coverage evidence is missing or differs from baseline' }
 foreach ($report in $reports) {
+    $suite = ([xml](Get-Content $report.FullName -Raw)).testsuite
+    $properties = @($suite.SelectNodes('properties/property'))
+    $cases = @($suite.SelectNodes('.//testcase'))
+    # Surefire writes no fork properties when the very first suite is entirely skipped.
+    if ($Attribution -and !$properties.Count -and $cases.Count -and !@($cases | Where-Object { !$_.SelectSingleNode('skipped') }).Count) { continue }
     $props = @{}
-    foreach ($p in ([xml](Get-Content $report.FullName -Raw)).testsuite.properties.property) { $props[$p.name] = $p.value }
+    foreach ($p in $properties) { $props[$p.name] = $p.value }
     if ($props['java.runtime.version'] -cne $pin.runtime -or $props['java.vendor'] -cne 'Microsoft' -or
         $props['os.arch'] -cne 'aarch64' -or $props['java.home'] -ne $jdk) {
         throw " ERROR - Wrong Surefire JDK in $($report.Name): $($props['java.runtime.version']) at $($props['java.home'])"
@@ -146,6 +168,11 @@ if (!$version.Contains("Maven home: $env:MAVEN_USER_HOME\", [StringComparison]::
         ForEach-Object { "$_=$($props[$_])" }) | Set-Content "$round\placement.txt"
 Compress-Archive -LiteralPath $reports.FullName -DestinationPath "$probe\tests.zip"
 Copy-Item -LiteralPath "$src\target\jacoco.exec" -Destination $probe
+if ($Attribution) {
+    & .\mvnw.cmd -o $repoArg org.jacoco:jacoco-maven-plugin:0.8.13:report *> "$round\coverage.log"
+    Assert-Exit 'Exporting offline application coverage'
+    Copy-Item -LiteralPath "$src\target\site\jacoco\jacoco.xml" -Destination $probe
+}
 $total = $times.package + $times.test
 $metrics = @("scenario_runtime,$total", "build_time,$($times.package)", "test_time,$($times.test)")
 $metrics | Set-Content "$round\metrics.csv"

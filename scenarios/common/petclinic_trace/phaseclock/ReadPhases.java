@@ -61,9 +61,53 @@ class ReadPhases {
         };
         for (String name : required) if (seen.stream().noneMatch(n -> n.endsWith("." + name)))
             throw new IllegalStateException("Missing measured method: " + name);
-        if (args.length == 3 && Set.of("--hibernate", "--windows-pmu").contains(args[2])) {
+        if (args.length >= 3 && Set.of("--hibernate", "--windows-pmu").contains(args[2])) {
             exportHibernate(source, pid);
             if (args[2].equals("--windows-pmu")) exportWindowsClock(source, pid);
+            if (args.length == 4 && args[3].equals("--attribution")) exportMapClock(source, pid);
+        }
+    }
+
+    static void exportMapClock(Path source, long pid) throws Exception {
+        var clocks = new ArrayList<RecordedEvent>();
+        var flags = new HashMap<String, String>();
+        try (var f = new RecordingFile(source)) {
+            while (f.hasMoreEvents()) {
+                var e = f.readEvent();
+                switch (e.getEventType().getName()) {
+                    case "hobl.CodeMapClock" -> clocks.add(e);
+                    case "jdk.BooleanFlag", "jdk.LongFlag" -> {
+                        if ("Default".equals(e.getString("origin")))
+                            flags.put(e.getString("name"), String.valueOf((Object)e.getValue("value")));
+                    }
+                }
+            }
+        }
+        clocks.sort(Comparator.comparing(RecordedEvent::getStartTime));
+        if (!clocks.stream().map(e -> e.getString("boundary")).toList().equals(
+                List.of("ready", "before-build", "after-build", "before-build", "after-build"))
+                || !"true".equals(flags.get("TieredCompilation")) || !"4".equals(flags.get("TieredStopAtLevel")))
+            throw new IllegalStateException("Expected two mapped builds in a default-tiered fork");
+        boolean load = false, end = false;
+        try (var map = Files.newBufferedReader(source.resolveSibling("jit-map.tsv"))) {
+            if (!"native_ns\tpid\tevent\taddress_hex\tsize\tmethod_id_hex\tsymbol".equals(map.readLine()))
+                throw new IllegalStateException("Unexpected code map header");
+            for (String line; (line = map.readLine()) != null;) {
+                var r = line.split("\t", 7);
+                if (r.length != 7 || Long.parseLong(r[1]) != pid || end || r[2].equals("error"))
+                    throw new IllegalStateException("Invalid or mixed-PID code map");
+                load |= r[2].equals("load");
+                end = r[2].equals("end");
+            }
+        }
+        if (!load || !end) throw new IllegalStateException("No compiled method loads or missing clean fork end");
+        try (var out = Files.newBufferedWriter(source.resolveSibling("jit-clock.tsv"))) {
+            out.write("pid\tos_tid\tboundary\tnative_ns\tbefore_utc\tafter_utc\n");
+            for (var e : clocks) {
+                if (e.getLong("pid") != pid) throw new IllegalStateException("Mixed code map PIDs");
+                out.write(pid+"\t"+e.getThread().getOSThreadId()+"\t"+e.getString("boundary")+"\t"+
+                        e.getLong("nativeNs")+"\t"+e.getStartTime()+"\t"+e.getEndTime()+"\n");
+            }
         }
     }
 
@@ -121,6 +165,7 @@ class ReadPhases {
             }
         }
         if (windows.isEmpty()) throw new IllegalStateException("No Hibernate build window in fork recording");
+        windows.sort(Comparator.comparing(Window::start));
         try (var out = Files.newBufferedWriter(source.resolveSibling("hibernate-windows.tsv"));
              var samples = Files.newBufferedWriter(source.resolveSibling("hibernate-samples.tsv"));
              var jit = Files.newBufferedWriter(source.resolveSibling("fork-jit.tsv"));

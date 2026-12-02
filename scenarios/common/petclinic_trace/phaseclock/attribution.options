@@ -1,0 +1,4 @@
+-Dhobl.attribution=true
+-Djunit.jupiter.testclass.order.default=org.junit.jupiter.api.ClassOrderer$ClassName
+-Djunit.jupiter.testmethod.order.default=org.junit.jupiter.api.MethodOrderer$MethodName
+-Djunit.jupiter.execution.parallel.enabled=false

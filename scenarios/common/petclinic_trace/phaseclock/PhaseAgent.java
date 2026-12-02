@@ -6,6 +6,9 @@ import org.objectweb.asm.*;
 
 public final class PhaseAgent implements ClassFileTransformer, Opcodes {
     private static final String HIBERNATE = "org.hibernate.boot.internal.SessionFactoryBuilderImpl";
+    private static final String CONTEXT = "org/springframework/test/context/cache/DefaultCacheAwareContextLoaderDelegate";
+    private static final String PROXY = "org/hibernate/proxy/pojo/bytebuddy/ByteBuddyProxyHelper";
+    private static final String OPTIMIZER = "org/hibernate/bytecode/internal/bytebuddy/BytecodeProviderImpl";
     private final Map<String, Set<String>> methods = new HashMap<>();
     private void watch(String owner, String names) {
         methods.put(owner.replace('.', '/'), Set.of(names.split(" ")));
@@ -13,6 +16,11 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
     private PhaseAgent(boolean fork) {
         if (fork) {
             if (Boolean.getBoolean("hobl.hibernateProbe")) watch(HIBERNATE, "build");
+            if (Boolean.getBoolean("hobl.attribution")) {
+                watch(CONTEXT, "loadContextInternal");
+                watch(PROXY, "buildProxy");
+                watch(OPTIMIZER, "getReflectionOptimizer");
+            }
             watch("org.apache.maven.surefire.booter.ForkedBooter", "main run");
             watch("org.apache.maven.surefire.junitplatform.JUnitPlatformProvider", "invoke");
             watch("org.junit.platform.launcher.core.EngineDiscoveryOrchestrator", "discover");
@@ -93,6 +101,7 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
             recording.setDestination(dest);
             recording.setDumpOnExit(true);
             recording.start();
+            if (role.equals("fork") && Boolean.getBoolean("hobl.attribution")) PhaseHook.enableCodeMap(dir);
         }
         if (!Set.of("package", "test", "fork").contains(role)) throw new IllegalArgumentException("Invalid role");
         PhaseHook.init(role);
@@ -107,6 +116,11 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                 var mv = super.visitMethod(access, name, desc, sig, ex);
                 if (owner.equals(HIBERNATE.replace('.', '/')) &&
                     ((access & (ACC_BRIDGE | ACC_SYNTHETIC)) != 0 || !desc.startsWith("()"))) return mv;
+                if (owner.equals(CONTEXT) && !desc.equals("(Lorg/springframework/test/context/MergedContextConfiguration;)Lorg/springframework/context/ApplicationContext;")) return mv;
+                if (owner.equals(PROXY) && !desc.equals("(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/Class;")) return mv;
+                if (owner.equals(OPTIMIZER) && !Set.of(
+                    "(Ljava/lang/Class;Ljava/util/Map;)Lorg/hibernate/bytecode/spi/ReflectionOptimizer;",
+                    "(Ljava/lang/Class;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/Class;)Lorg/hibernate/bytecode/spi/ReflectionOptimizer;").contains(desc)) return mv;
                 if (!methods.get(owner).contains(name) || (access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) return mv;
                 return new MethodVisitor(ASM9, mv) {
                     final Label start = new Label(), end = new Label();
@@ -119,6 +133,21 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                             mv.visitMethodInsn(INVOKEVIRTUAL,"org/apache/maven/plugin/descriptor/MojoDescriptor","getFullGoalName","()Ljava/lang/String;",false);
                         } else if (name.equals("doCreateBean") && desc.startsWith("(Ljava/lang/String;")) {
                             mv.visitVarInsn(ALOAD,1);
+                        } else if (owner.equals(CONTEXT)) {
+                            mv.visitVarInsn(ALOAD,1);
+                            mv.visitMethodInsn(INVOKEVIRTUAL,"org/springframework/test/context/MergedContextConfiguration",
+                                    "getTestClass","()Ljava/lang/Class;",false);
+                            mv.visitVarInsn(ALOAD,1);
+                            mv.visitMethodInsn(INVOKEVIRTUAL,"org/springframework/test/context/MergedContextConfiguration",
+                                    "getClasses","()[Ljava/lang/Class;",false);
+                            mv.visitVarInsn(ALOAD,1);
+                            mv.visitMethodInsn(INVOKEVIRTUAL,"org/springframework/test/context/MergedContextConfiguration",
+                                    "getActiveProfiles","()[Ljava/lang/String;",false);
+                            mv.visitMethodInsn(INVOKESTATIC,"hobl/phase/PhaseHook","contextItem",
+                                    "(Ljava/lang/Class;[Ljava/lang/Class;[Ljava/lang/String;)Ljava/lang/String;",false);
+                        } else if (owner.equals(PROXY) || owner.equals(OPTIMIZER)) {
+                            mv.visitVarInsn(ALOAD,1);
+                            mv.visitMethodInsn(INVOKEVIRTUAL,"java/lang/Class","getName","()Ljava/lang/String;",false);
                         } else if (owner.endsWith("/TestMethodTestDescriptor") && (access & ACC_STATIC) == 0) {
                             mv.visitVarInsn(ALOAD,0);
                             mv.visitMethodInsn(INVOKEVIRTUAL,owner,"getUniqueId","()Lorg/junit/platform/engine/UniqueId;",false);

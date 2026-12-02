@@ -221,7 +221,8 @@ def main(args):
         args = args[:-1]
     preparing = args in (['prepare'], ['prepare-only'])
     if sys.platform != 'darwin' or not (preparing or
-            len(args) >= 3 and args[0] == 'record' and args[3:] in ([], ['--hibernate'])):
+            len(args) >= 3 and args[0] == 'record' and (args[3:] in ([], ['--hibernate'])
+            or (pmu and args[3:] == ['--hibernate', '--attribution']))):
         raise ValueError('On macOS use prepare, or record RUNNER LOOP')
     exe, env, instruments = resolve(preparing, preflight=args == ['prepare-only'], pmu=pmu)
     print(f"Instruments: {exe}; {' '.join(instruments)}", flush=True)
@@ -260,8 +261,18 @@ def main(args):
                             f'/trace-toc/run/data/table[@schema="{PMU_SCHEMA}"]',
                             '--output', raw], env=env, check=True, timeout=600)
             counter_windows(raw, utc_ns(ET.parse(toc).findtext('.//start-date')), windows,
-                            windows_file.with_name('hibernate-pmu.tsv'))
+                            windows_file.with_name('hibernate-pmu.tsv'),
+                            windows_file.with_name('hibernate-intervals.tsv') if '--attribution' in args else None)
             tables = [f'PMU={PMU_SCHEMA}']
+            if '--attribution' in args:
+                # Export actual target samples, not the template name or the JFR sampling thread.
+                profile = windows_file.with_name('time-profile.xml')
+                subprocess.run([exe, 'export', '--input', trace, '--xpath',
+                                '/trace-toc/run/data/table[@schema="time-profile"]',
+                                '--output', profile], env=env, check=True, timeout=600)
+                if not any(el.tag == 'frame' and el.get('addr') for _, el in ET.iterparse(profile)):
+                    raise RuntimeError('No frame addresses in the Instruments time profile; raw trace retained')
+                tables.append('CPU=time-profile')
         else:
             tables = verify_tables(exe, env, trace, toc, pmu)
         (data / (name + '.tables.txt')).write_text('\n'.join(tables) + '\n')

@@ -78,7 +78,7 @@ def timed(command, env, log, boundaries=None):
     return elapsed / 1e9
 
 
-def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
+def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=False):
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'Native Apple Silicon required')
     require(not any(os.environ.get(k) for k in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS',
                                                 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH')), 'Unexpected JVM/Maven overrides')
@@ -104,7 +104,14 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
                PATH=f"{jdk}/bin:{os.environ['PATH']}")
     wrapper = str(SRC / 'mvnw')
     repo_arg = f'-Dmaven.repo.local={ROOT}/repository'
+    src = Path(__file__).resolve().parent / 'phaseclock'
     if mode == 'prep':
+        if attribution:
+            from petclinic_instruments import resolve
+            _, dev_env, _ = resolve(False, pmu=True)
+            subprocess.run(['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-O2', '-dynamiclib',
+                            '-I', jdk / 'include', '-I', jdk / 'include/darwin', src / 'jit-map.c',
+                            '-o', ROOT / 'libhobl_jitmap.dylib'], check=True, env=dev_env)
         timed([wrapper, repo_arg, 'clean', 'verify'], env, ROOT / 'logs/prep.log')
         return
     number = int(mode)
@@ -114,7 +121,6 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
     timed([wrapper, repo_arg, 'clean'], env, folder / 'clean.log')
     build_env = test_env = env
     if phase_probe:
-        src = Path(__file__).resolve().parent / 'phaseclock'
         bundle = folder / ('phaseclock-' + uuid.uuid4().hex)
         java = jdk / 'bin/java'
         subprocess.run([java, src / 'BuildPhaseBundle.java', src, ROOT / 'repository', bundle], env=env, check=True)
@@ -125,9 +131,13 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
             test_env['JAVA_TOOL_OPTIONS'] += ' -Dhobl.hibernateProbe=true'
         if mac_pmu:
             test_env['JAVA_TOOL_OPTIONS'] += ' --enable-native-access=ALL-UNNAMED -Dhobl.macPmu=true'
+        if attribution:
+            shutil.copyfile(ROOT / 'libhobl_jitmap.dylib', bundle / 'libhobl_jitmap.dylib')
+            test_env['JAVA_TOOL_OPTIONS'] += ' ' + ' '.join((src / 'attribution.options').read_text().splitlines())
     boundaries = [] if phase_probe else None
     build = timed([wrapper, '-o', repo_arg, '-DskipTests', 'package'], build_env, folder / 'package.log', boundaries)
-    test = timed([wrapper, '-o', repo_arg, 'test'], test_env, folder / 'test.log', boundaries)
+    order = ['-Dsurefire.runOrder=alphabetical'] if attribution else []
+    test = timed([wrapper, '-o', repo_arg, *order, 'test'], test_env, folder / 'test.log', boundaries)
     if phase_probe:
         with (bundle / 'commands.csv').open('x', newline='') as stream:
             csv.writer(stream).writerows([('phase', 'start_utc_ms', 'end_utc_ms', 'wall_ns'), *boundaries])
@@ -143,14 +153,24 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
         for role in ('package', 'test', 'fork'):
             with (bundle / (role + '-spans.tsv')).open('x') as out:
                 extra = ['--hibernate'] if hibernate and role == 'fork' else []
+                if attribution and role == 'fork':
+                    extra.append('--attribution')
                 subprocess.run([java, '-cp', bundle / 'classes', 'ReadPhases', bundle / (role + '.jfr'), role, *extra],
                                env=env, stdout=out, check=True)
         with zipfile.ZipFile(bundle / 'tests.zip', 'x', compression=zipfile.ZIP_DEFLATED) as archive:
             for report in reports:
                 archive.write(report, report.name)
         shutil.copyfile(SRC / 'target/jacoco.exec', bundle / 'jacoco.exec')
+        if attribution:
+            timed([wrapper, '-o', repo_arg, 'org.jacoco:jacoco-maven-plugin:0.8.13:report'], env, folder / 'coverage.log')
+            shutil.copyfile(SRC / 'target/site/jacoco/jacoco.xml', bundle / 'jacoco.xml')
     for report in reports:
-        props = {p.get('name'): p.get('value') for p in ET.parse(report).findall('./properties/property')}
+        suite = ET.parse(report)
+        report_props = {p.get('name'): p.get('value') for p in suite.findall('./properties/property')}
+        cases = list(suite.iter('testcase'))
+        if attribution and not report_props and cases and all(c.find('skipped') is not None for c in cases):
+            continue
+        props = report_props
         check_fork_jdk(props, pin)
         require(Path(props['java.home']).resolve() == jdk.resolve(), f'Unexpected fork home: {props["java.home"]}')
         for key in ('java.home', 'user.home', 'java.io.tmpdir', 'localRepository', 'basedir',
@@ -169,7 +189,9 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[2:] not in ([], ['--phase-probe'], ['--phase-probe', '--hibernate'],
-                            ['--phase-probe', '--hibernate', '--mac-pmu']):
+    opts = sys.argv[2:]
+    if not ((sys.argv[1] == 'prep' and opts in ([], ['--attribution'])) or
+            (sys.argv[1].isdigit() and opts in ([], ['--phase-probe'], ['--phase-probe', '--hibernate'],
+                ['--phase-probe', '--hibernate', '--mac-pmu'], ['--phase-probe', '--hibernate', '--attribution', '--mac-pmu']))):
         raise ValueError('Unexpected full-volume runner arguments')
-    main(sys.argv[1], bool(sys.argv[2:]), '--hibernate' in sys.argv[2:], '--mac-pmu' in sys.argv[2:])
+    main(sys.argv[1], '--phase-probe' in opts, '--hibernate' in opts, '--mac-pmu' in opts, '--attribution' in opts)

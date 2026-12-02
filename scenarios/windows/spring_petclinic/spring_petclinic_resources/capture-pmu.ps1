@@ -1,13 +1,15 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 param(
     [Parameter(Mandatory)][ValidateSet('canary','petclinic')][string]$Stage,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
+    [switch]$Attribution
 )
 $ErrorActionPreference = 'Stop'
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
 New-Item -ItemType Directory -Path $out | Out-Null
 $wpr = (Get-Command wpr.exe -CommandType Application).Source
-$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'petclinic_arm64_pmc.wprp')).FullName
+$profileName = if ($Attribution) { 'petclinic_arm64_stacks.wprp' } else { 'petclinic_arm64_pmc.wprp' }
+$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileName)).FullName
 $instance = "HOBL-PetClinic-$Stage-$([guid]::NewGuid())"
 function Invoke-Wpr([string[]]$Arguments, [string]$Log) {
     Add-Content -LiteralPath "$out\commands.txt" -Value ("$wpr " + ($Arguments -join ' '))
@@ -27,8 +29,10 @@ try {
     if ($Stage -eq 'canary') {
         [PmuCanary]::Run("$out\blocks.csv", 13, 19, $start)
     } else {
+        $extra = @()
+        if ($Attribution) { $extra += '-Attribution' }
         & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot\spring_petclinic_full.ps1" `
-            -workspaceDrive $workspaceDrive -Mode Run -HibernateProbe -ValidatedPmu
+            -workspaceDrive $workspaceDrive -Mode Run -HibernateProbe -ValidatedPmu @extra
         if ($LASTEXITCODE) { throw " ERROR - Paired PetClinic failed (exit $LASTEXITCODE)" }
     }
 } finally {

@@ -206,3 +206,63 @@ Replay either stage on a 64-bit Windows host, using its job result directory:
 python scenarios\windows\spring_petclinic\pmu_audit.py $runDir canary
 python scenarios\windows\spring_petclinic\pmu_audit.py $runDir petclinic
 ```
+
+### Matched caller attribution (opt-in, one paired diagnostic)
+
+Clone the validated Windows PMU and attached Mac PMU recipes, keep all their
+settings, and add `spring_petclinic:hibernate_attribution=1` on Windows or
+`mac_spring_petclinic:hibernate_attribution=1` on Mac. Both require
+`paired_trace=1 hibernate_probe=1 hibernate_pmu=1 loops=1` and `global:iterations=1`;
+Windows also requires `pmu_mode=validated`. No change to the stock JaCoCo scope,
+JVM tiering, worker affinity or baseline scenario. Native probe compilation
+uses the pinned JDK headers and a discovered ARM64 MSVC installation (Windows)
+or Xcode clang (Mac) **during prep**, not during the build window. Do not copy
+in a DLL from a different run. Missing compiler is a prep failure.
+
+Surefire sorts classes, Jupiter orders classes/methods, and parallel Jupiter
+execution is off. Verify the *observed* suite and method sequence, skipped
+tests, actual fork properties and application JaCoCo lines/branches, not just
+these settings. The parent of each `build()` is traced through the actual
+Spring context creation. Under that caller, record the entity and descriptor of
+each `buildProxy` and `getReflectionOptimizer` call (including the `Map`
+overload); there is no timer on each generated class. Never add nested times.
+
+On Windows the CRC canary and subsequent PetClinic run each use one exclusive
+WPR session. Timer-driven `SampledProfile` stacks and loader events are added
+to the existing **two CSwitch counters**, not a third PMU interrupt source.
+The host requires loss-free raw playback, unchanged validity/scaling gates
+and verified stacks on both canary workers before it starts Maven. For a build
+sample, match the interrupted TID and the stack record's embedded QPC/PID/TID;
+check the sampled IP against the leaf and the core against the scheduler.
+Unmatched samples remain visible. `jvm-image.tsv` is the actual fork's
+image base, size, checksum, timestamp and RSDS GUID/age. On Mac retain the
+attached Instruments `.trace.zip`, export its `time-profile` backtraces,
+and filter by fork PID, Darwin kernel TID and build window.
+
+The fork's `jit-map.tsv` contains JVMTI executable ranges, method IDs,
+loads/unloads, stubs and a clean-end marker. `jit-clock.tsv` brackets native
+clock reads around **each** build. The Windows native clock is QPC; the Mac
+UTC join includes the Instruments origin's 1 ms uncertainty. Map only
+unambiguous live ranges: do not infer an inline frame, interpreted bytecode,
+compiler tier, or the execution of a compilation from its completion event.
+
+On a 64-bit Windows analysis host, with fresh output paths:
+
+```powershell
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary --stacks
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir petclinic --stacks
+python utilities\petclinic\verify_attribution.py --windows $winDir --windows-plan $winId --mac $macDir --mac-plan $macId --out $newOut --image $jvmDll --pdb $jvmPdb --pdbutil $llvmPdbutil
+```
+
+Obtain the PE/PDB for the **recorded** image. The last three arguments are a
+set; without them no Windows native function is inferred. Even with them,
+unmatched or aliased functions remain unknown. `builds.tsv` compares the two
+calls separately. `operations.tsv` gives per-entity calls and only the
+complete, same-core PMU slices inside each subcall (1 ms edge guard on both
+platforms); short calls may have *no* such slice. `samples.tsv` contains
+observations, not time or cycles. First align work, then compare instructions
+per covered ms, CPI and cycles per covered ns (effective GHz). Check privilege
+filters and multiplexing from the actual recordings independently; a template
+label is not proof of equal counter scope. Even matched paths and higher CPI
+alone do not distinguish different generated code, cache/memory behavior or
+core design. This diagnostic is not a throughput baseline.

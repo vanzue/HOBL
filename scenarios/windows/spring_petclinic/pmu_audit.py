@@ -44,19 +44,28 @@ def membership(runs, lo, hi):
     return [(r, r.start < lo or r.end > hi) for r in runs if r.end > lo and r.start < hi]
 
 
-def measure(trace, sources, tid, lo, hi, label, core=None, alternate=()):
+def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=0):
     runs = trace.runs[tid]
+    clocks = [(lo, hi), *alternate]
     selection = membership(runs, lo, hi)
-    for left, right in [(lo, hi), *alternate]:
+    for left, right in clocks:
         if not trace.start <= left < right <= trace.end or any(
                 b > left and a < right for a, b in trace.gaps[tid]):
             raise ValueError(f'{label}: clock outside ETL or broken target CSwitch continuity')
-        if membership(runs, left, right) != selection:
+        if margin and max(abs(left-lo), abs(right-hi)) > margin:
+            raise ValueError(f'{label}: JFR clock disagreement exceeds guard')
+        if not margin and membership(runs, left, right) != selection:
             raise ValueError(f'{label}: JFR clock uncertainty changes interval membership')
+    if margin:
+        # A slice near the artificial guard edge can change membership even when the clocks agree
+        # to microseconds. Count it only if it is complete under *every* allowed mapping.
+        lefts, rights = zip(*clocks)
+        selection = [(r, r.start < max(lefts)+margin or r.end > min(rights)-margin) for r in runs
+                     if r.end > min(lefts)-margin and r.start < max(rights)+margin]
     ins = cyc = covered = scheduled = accepted = edges = rejected = 0
     ledger = []
     for r, boundary in selection:
-        overlap = min(hi, r.end) - max(lo, r.start)
+        overlap = max(0, min(hi, r.end) - max(lo, r.start))
         scheduled += overlap
         cuts = [trace.status[r.cpu].get(sources[n]) for n in trace.names]
         if core is not None and r.cpu != core:
@@ -145,7 +154,7 @@ def canary(trace, sources, blocks, folder):
         raise ValueError('Canary rejected ' + ', '.join(failed) + '; see canary-summary.tsv')
 
 
-def petclinic(trace, sources, windows, clocks, folder):
+def petclinic(trace, sources, windows, clocks, folder, margin=0):
     rows, ledger = [], []
     if len(windows) != 2:
         raise ValueError('Expected two separate JFR build windows')
@@ -168,7 +177,8 @@ def petclinic(trace, sources, windows, clocks, folder):
                 raise ValueError('JFR duration inconsistent with QPC')
             alts = [(int(c['start_ticks']) + int(c[key]), int(c['start_ticks']) + int(c[key]) + hi-lo)
                     for key in ('min_offset', 'max_offset')]
-            metrics, entries = measure(trace, sources, int(w['os_tid']), lo, hi, row['window'], alternate=alts)
+            metrics, entries = measure(trace, sources, int(w['os_tid']), lo, hi, row['window'], alternate=alts,
+                                       margin=margin)
         except ValueError as exc:
             row['error'] = str(exc)
         else:
@@ -188,7 +198,7 @@ def petclinic(trace, sources, windows, clocks, folder):
         raise ValueError(f"First build: {rows[0]['error']}; see hibernate-pmu.tsv")
 
 
-def audit(result, stage):
+def audit(result, stage, stacks=False):
     folder = result / ('pmu-' + stage)
     text = (folder / 'sources.txt').read_text(encoding='utf-8-sig')
     pairs = re.findall(r'(?m)^\s*(\d+)\s+(CycleCount|InstructionRetired)\s+', text)
@@ -212,10 +222,33 @@ def audit(result, stage):
     if stage == 'canary':
         canary(trace, sources, windows, folder)
     else:
-        petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder)
+        petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder,
+                  margin=trace.frequency // 1000 if stacks else 0)
+    if stacks:
+        if __package__:
+            from .pmu_stacks import collect
+        else:
+            from pmu_stacks import collect
+        if stage == 'canary':
+            bounds = [(f"cpu-{b['cpu']}", int(b['tid']), int(b['start_qpc']), int(b['end_qpc']))
+                      for b in windows if int(b['repetitions']) > 0]
+            required = {b[0] for b in bounds}
+        else:
+            bounds = [(r['window'], int(r['tid']), int(r['start_qpc']), int(r['end_qpc']))
+                      for r in read(folder / 'hibernate-pmu.tsv', '\t') if r['start_qpc']]
+            required = {'build-1'}
+        rows, modules = collect(folder / (stage + '.etl'), pid, bounds, trace)
+        if rows:
+            write(folder / 'caller-stacks.tsv', rows)
+        if modules:
+            write(folder / 'jvm-image.tsv', modules)
+        if not required <= {r['window'] for r in rows if r['verified']}:
+            raise ValueError('Missing on-core, leaf-verified timer stacks for ' + str(sorted(required)))
+        if stage == 'petclinic' and len(modules) != 1:
+            raise ValueError('No unique JVM image + RSDS identity for the actual Surefire PID')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[2] not in ('canary', 'petclinic'):
-        sys.exit(__doc__)
-    audit(Path(sys.argv[1]), sys.argv[2])
+    if len(sys.argv) < 3 or sys.argv[2] not in ('canary', 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
+        sys.exit(__doc__ + ' Add --stacks only for hibernate_attribution=1.')
+    audit(Path(sys.argv[1]), sys.argv[2], stacks='--stacks' in sys.argv[3:])

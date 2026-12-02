@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="Kernel" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/><Buffers Value="128"/>
+    </SystemCollector>
+    <SystemProvider Id="SwitchesAndSamples">
+      <Keywords><Keyword Value="ProcessThread"/><Keyword Value="Loader"/><Keyword Value="CSwitch"/><Keyword Value="SampledProfile"/></Keywords>
+      <Stacks><Stack Value="SampledProfile"/></Stacks>
+    </SystemProvider>
+    <HardwareCounter Id="ArmCounters" Strict="true">
+      <Counters><Counter Value="InstructionRetired"/><Counter Value="CycleCount"/></Counters>
+      <Events><Event Value="CSwitch"/></Events>
+    </HardwareCounter>
+    <Profile Id="Trace.Verbose.File" Name="Trace" Description="ARM64 switch counters with timer-sampled stacks" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors><SystemCollectorId Value="Kernel"><SystemProviderId Value="SwitchesAndSamples"/><HardwareCounterId Value="ArmCounters"/></SystemCollectorId></Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

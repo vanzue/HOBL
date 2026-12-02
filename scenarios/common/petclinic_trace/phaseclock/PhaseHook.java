@@ -5,6 +5,7 @@ import java.lang.management.ThreadMXBean;
 import java.lang.foreign.*;
 import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.nio.file.Path;
 import jdk.jfr.*;
 
 public final class PhaseHook {
@@ -20,6 +21,31 @@ public final class PhaseHook {
     public static final class Anchor extends Event {
         public String role, boundary;
         public long pid, parentPid, epochMillis, monotonicNs, vmStartMillis, premainNs;
+    }
+
+    @Name("hobl.CodeMapClock") @StackTrace(false)
+    public static final class MapClock extends Event {
+        public long nativeNs, pid;
+        public String boundary;
+    }
+    private static boolean mapped;
+    private static native void startCodeMap(String path);
+    private static native long mapNanos();
+    public static void enableCodeMap(Path dir) {
+        System.load(dir.resolve(System.mapLibraryName("hobl_jitmap")).toAbsolutePath().toString());
+        startCodeMap(dir.resolve("jit-map.tsv").toAbsolutePath().toString());
+        mapped = true;
+        mapClock("ready");
+    }
+    public static String contextItem(Class<?> test, Class<?>[] config, String[] profiles) {
+        var names = new java.util.StringJoiner(",");
+        for (var c : config) names.add(c.getName());
+        return test.getName() + "|classes=" + names + "|profiles=" + String.join(",", profiles);
+    }
+    private static void mapClock(String boundary) {
+        var e = new MapClock();
+        e.boundary = boundary; e.pid = ProcessHandle.current().pid();
+        e.begin(); e.nativeNs = mapNanos(); e.end(); e.commit();
     }
 
     private static final ThreadMXBean cpu = ManagementFactory.getThreadMXBean();
@@ -52,6 +78,7 @@ public final class PhaseHook {
     public static void enter(String op, String item) {
         if (first.get() && first.compareAndSet(true,false)) anchor("first-instrumented-entry");
         if (op.contains("::main(")) anchor(op);
+        if (mapped && op.startsWith("org.hibernate.boot.internal.SessionFactoryBuilderImpl::build(")) mapClock("before-build");
         var s = states.get(); var e = new Span();
         e.role = role; e.operation = op; e.item = item; e.id = ++s.sequence;
         e.parent = s.stack.isEmpty() ? 0 : s.stack.peek().id;
@@ -75,5 +102,6 @@ public final class PhaseHook {
         var e = states.get().stack.pop(); e.end();
         e.threadCpu = cpu.getCurrentThreadCpuTime() - e.threadCpu;
         e.failed = failed; e.commit();
+        if (mapped && e.operation.startsWith("org.hibernate.boot.internal.SessionFactoryBuilderImpl::build(")) mapClock("after-build");
     }
 }

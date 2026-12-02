@@ -24,6 +24,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'paired_trace', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
+    Params.setDefault(module, 'hibernate_attribution', '0')
     Params.setDefault(module, 'pmu_mode', '')
     Params.setDefault(module, 'workspace_drive', '')
 
@@ -39,6 +40,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         pmu = Params.get(self.module, 'hibernate_pmu')
         mode = Params.get(self.module, 'pmu_mode')
         self.validated_pmu = mode == 'validated'
+        attrib = Params.get(self.module, 'hibernate_attribution')
+        self.attribution = attrib == '1'
+        if attrib not in ('0', '1') or (self.attribution and not self.validated_pmu):
+            raise ValueError('hibernate_attribution requires pmu_mode=validated')
         if mode not in ('', 'validated') or (self.validated_pmu and (
                 not self.paired or focus != '1' or pmu != '1' or self.loops != '1'
                 or Params.get('global', 'iterations') != '1' or 'power_mode' not in self.tools.split()
@@ -69,9 +74,14 @@ class SpringPetClinic(core.app_scenario.Scenario):
                          self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             if self.validated_pmu:
-                for path in (source / 'PmuCanary.cs', source / 'capture-pmu.ps1', Path('providers', 'petclinic_arm64_pmc.wprp')):
+                profile = 'petclinic_arm64_stacks.wprp' if self.attribution else 'petclinic_arm64_pmc.wprp'
+                for path in (source / 'PmuCanary.cs', source / 'capture-pmu.ps1', Path('providers', profile)):
                     self._upload(str(path), self.dut_exec_path, check_modified=False)
                 self.pmu_capture = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive[0]}'
+                if self.attribution:
+                    self._upload(str(source / 'build-jitmap.ps1'), self.dut_exec_path, check_modified=False)
+                    self.pmu_capture += ' -Attribution'
+                    self.paired_args += ' -Attribution'
                 super().setUp()
                 if self.trace_started:
                     raise RuntimeError('Unexpected framework trace in exclusive PMC mode')
@@ -127,7 +137,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             try:
                 self._call(['pwsh', f'{self.pmu_capture} -Stage canary'], timeout=600)
                 self._copy_data_from_remote(self.result_dir)
-                audit(result, phase)
+                audit(result, phase, stacks=self.attribution)
                 phase = 'prep'
                 self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Prep'],
                            fail_on_exception=False, timeout=3600)
@@ -157,7 +167,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if getattr(self, 'pmu_captured', False):
             from .pmu_audit import audit
             try:
-                audit(Path(self.result_dir), 'petclinic')
+                audit(Path(self.result_dir), 'petclinic', stacks=self.attribution)
             except Exception as exc:
                 (Path(self.result_dir) / 'pmu-outcome.txt').write_text(f'PetClinic: {exc}\n', encoding='utf-8')
                 raise

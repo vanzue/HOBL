@@ -26,6 +26,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'pmu_smoke', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
+    Params.setDefault(module, 'hibernate_attribution', '0')
 
 
     def setUp(self):
@@ -47,6 +48,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         if pmu not in ('0', '1') or (pmu == '1' and not self.paired):
             raise ValueError('hibernate_pmu requires paired_trace=1')
         self.pmu_arg = ' --pmu' if pmu == '1' else ''
+        attrib = Params.get(self.module, 'hibernate_attribution')
+        self.attribution = attrib == '1'
+        if attrib not in ('0', '1') or (self.attribution and
+                (focus != '1' or pmu != '1' or self.loops != '1' or Params.get('global', 'iterations') != '1')):
+            raise ValueError('hibernate_attribution requires one paired Hibernate PMU iteration')
+        if self.attribution:
+            self.focus_arg += ' --attribution'
         prepare = Params.get(self.module, 'xcode_prepare_only')
         self.xcode_prepare_only = prepare == '1'
         if prepare not in ('0', '1') or (self.xcode_prepare_only and (self.paired or self.jfr_only)):
@@ -83,7 +91,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                 self._upload(os.path.join(source, 'petclinic_instruments.py'), self.dut_exec_path, check_modified=False)
                 self.recorder = f'{self.dut_exec_path}/petclinic_instruments.py'
                 self._call(['/usr/bin/python3', f'"{self.recorder}" prepare{self.pmu_arg}'], fail_on_exception=False, timeout=7200)
-            self._call(['/usr/bin/python3', f'"{self.runner}" prep'], fail_on_exception=False, timeout=3600)
+            prep_arg = ' --attribution' if self.attribution else ''
+            self._call(['/usr/bin/python3', f'"{self.runner}" prep{prep_arg}'], fail_on_exception=False, timeout=3600)
             super().setUp()
             return
 

@@ -6,6 +6,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+if __package__:
+    from .verify_attribution import CodeMap, add_operation_counts, mac_samples
+else:
+    from verify_attribution import CodeMap, add_operation_counts, mac_samples
 
 
 path = (Path(__file__).resolve().parents[2] / 'scenarios/macos/mac_spring_petclinic/'
@@ -97,8 +101,67 @@ class WindowsPmuTests(unittest.TestCase):
                 self.assertEqual([r['window'] for r in windows.read(out / 'hibernate-intervals.tsv', '\t')],
                                  [f'build-{2-bad}'])
 
+    def test_attribution_counts_only_full_subcall_intervals(self):
+        ops = [dict(call=1, start_utc='1970-01-01T00:00:00.010Z', wall_ns=10_000_000),
+               dict(call=2, start_utc='1970-01-01T00:00:00.025Z', wall_ns=500_000)]
+        add_operation_counts(ops, {1: [(10_500_000, 12_000_000, 900, 600), (13_000_000, 18_000_000, 1200, 400)],
+                                   2: [(25_000_000, 25_200_000, 90, 60)]})
+        self.assertEqual((ops[0]['complete_intervals'], ops[0]['subcall_edges_in_build_ledger'],
+                          ops[0]['covered_instructions'], ops[0]['covered_ns']), (1, 1, 1200, 5_000_000))
+        self.assertIsNone(ops[1]['cpi'])
+        self.assertIsNone(ops[1]['covered_instructions'])
+
+    def test_guard_excludes_disputed_slice_without_discarding_stable_interior(self):
+        t, sources, _ = self.fixture()
+        t.runs[41] = [Run(13, 41, n, n+10, (5, 10), (505, 310)) for n in (110, 150)]
+        row, entries = windows.measure(t, sources, 41, 100, 200, 'build', alternate=[(101, 201)], margin=10)
+        self.assertEqual([r['reason'] for r in entries], ['boundary', 'accepted'])
+        self.assertEqual((row['accepted'], row['instructions'], row['cycles']), (1, 500, 300))
+        with self.assertRaisesRegex(ValueError, 'clock disagreement'):
+            windows.measure(t, sources, 41, 100, 200, 'build', alternate=[(112, 212)], margin=10)
+
+    def test_code_map_rejects_reuse_unloads_other_pid_and_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            clocks = ['ready', 'before-build', 'after-build', 'before-build', 'after-build']
+            def stamp(n):
+                return f'1970-01-01T00:00:00.{n:09d}Z'
+            (p / 'jit-clock.tsv').write_text('pid\tos_tid\tboundary\tnative_ns\tbefore_utc\tafter_utc\n' +
+                ''.join(f'8\t9\t{s}\t{n}\t{stamp(n)}\t{stamp(n)}\n' for s, n in zip(clocks, (1, 10, 30, 40, 60))))
+            calls = [dict(os_tid='9', start_utc=stamp(n), end_utc=stamp(n+10)) for n in (15, 45)]
+            src = p / 'jit-map.tsv'
+            content = ('native_ns\tpid\tevent\taddress_hex\tsize\tmethod_id_hex\tsymbol\n'
+                       '3\t8\tload\t4000\t12\t1\tM\n4\t8\tload\t4000\t12\t1\tM\n'
+                       '6\t8\tload\t5000\t8\t2\tN\n25\t8\tunload\t4000\t0\t1\t\n')
+            end = '80\t8\tend\t0\t0\t0\t\n'
+            src.write_text(content+end)
+            m = CodeMap(p, 8, calls)
+            self.assertEqual(m.lookup(0x4004, 20, 1), 'load:M')
+            self.assertEqual(m.lookup(0x4004, 25, 1), 'outside confirmed lifetime')
+            self.assertFalse(m.lookup(0x400c, 20, 0))
+            src.write_text(content + '50\t8\tload\t4000\t12\t3\tX\n' + end)
+            self.assertEqual(CodeMap(p, 8, calls).lookup(0x4004, 20, 0), 'reused/overlap')
+            for bad in (content, content+end.replace('\t8\t', '\t7\t')):
+                src.write_text(bad)
+                with self.assertRaises(ValueError):
+                    CodeMap(p, 8, calls)
+
 
 class InstrumentsTests(unittest.TestCase):
+    def test_time_profile_uses_target_kernel_tid_clock_margin_and_xml_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'toc').write_text('<toc><start-date>1970-01-01T00:00:00Z</start-date></toc>')
+            (p / 'profile').write_text('<data><row><sample-time>100000</sample-time><thread id="1">'
+                '<tid>7</tid><process id="2"><pid>9</pid></process></thread><backtrace id="3">'
+                '<frame addr="0x1abc" name="leaf"/></backtrace></row>'
+                '<row><sample-time>3000000</sample-time><thread ref="1"/><backtrace ref="3"/></row>'
+                '<row><sample-time>4000000</sample-time><thread><tid>8</tid><process ref="2"/></thread>'
+                '<backtrace ref="3"/></row></data>')
+            w = dict(call=1, pid='9', kernel_tid='7', start_utc='1970-01-01T00:00:00Z',
+                     end_utc='1970-01-01T00:00:00.006Z')
+            self.assertEqual(list(mac_samples(p/'profile', p/'toc', [w])), [(1, 3_000_000, [(0x1abc, 'leaf')])])
+
     def test_pmu_recorder_targets_announced_fork_and_releases_only_when_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             gate = Path(tmp)
@@ -162,9 +225,12 @@ class InstrumentsTests(unittest.TestCase):
             xml.write_text('<rows>' + ''.join(row(*e) for e in events) + '</rows>')
             w = dict(pid=9, os_tid=17, kernel_tid=40, start_utc='1970-01-01T00:00:00.002000001Z',
                      end_utc='1970-01-01T00:00:00.015Z')
-            pmu.counter_windows(xml, 0, [w], root / 'out.tsv')
+            w['span_id'] = '12'
+            pmu.counter_windows(xml, 0, [w], root / 'out.tsv', root / 'ledger.tsv')
             self.assertEqual((w['cycles'], w['instructions'], w['covered_ns'], w['boundary_intervals']),
                              (200, 100, 3000000, 1))
+            self.assertEqual((root / 'ledger.tsv').read_text().splitlines()[1:],
+                             ['9\t40\t12\t0\t5000000\t8000000\t100\t200'])
 
     def test_pmu_smoke_exports_discovered_counter_table_without_custom_template(self):
         with tempfile.TemporaryDirectory() as tmp:
