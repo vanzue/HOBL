@@ -1,13 +1,14 @@
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -28,6 +29,38 @@ def require(ok, message):
 
 def output(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+def paired_jdk(root, pin, prepare):
+    dest = root / ('jdk-' + pin['runtime'])
+    sha = pin['macos-aarch64.tar.gz']
+    if prepare and not dest.exists():
+        name = f"microsoft-jdk-{pin['package']}-macos-aarch64.tar.gz"
+        with tempfile.TemporaryDirectory(dir=root, prefix='jdk-stage-') as tmp:
+            archive = Path(tmp) / name
+            subprocess.run(['/usr/bin/curl', '-fsSL', '--retry', '2', '--max-time', '600',
+                            '-o', archive, 'https://aka.ms/download-jdk/' + name], check=True)
+            digest = hashlib.sha256()
+            with archive.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(block)
+            require(digest.hexdigest() == sha, f'SHA-256 mismatch: {name}')
+            subprocess.run(['/usr/bin/tar', '-xzf', archive, '-C', tmp], check=True)
+            home, = Path(tmp).glob('jdk-*/Contents/Home')
+            require((home / 'bin/javac').is_file(), 'Invalid Apple Silicon JDK archive')
+            (home / '.hobl-sha256').write_text(sha)
+            home.rename(dest)
+    require((dest / '.hobl-sha256').read_text().strip() == sha, f'Unverified paired JDK: {dest}')
+    result = output(dest / 'bin/java', '-XshowSettings:properties', '-version', stderr=subprocess.STDOUT)
+    settings = dict(line.strip().split(' = ', 1) for line in result.splitlines() if ' = ' in line)
+    check_fork_jdk(settings, pin)
+    print(f"Paired JDK: {dest} (Microsoft {pin['runtime']}, aarch64; archive SHA-256 {sha})", flush=True)
+    return dest
+
+
+def check_fork_jdk(props, pin):
+    for key, value in {'java.runtime.version': pin['runtime'], 'java.vendor': 'Microsoft', 'os.arch': 'aarch64'}.items():
+        require(props.get(key) == value, f'Wrong paired JDK: {key}={props.get(key)}, expected {value}')
 
 
 def timed(command, env, log, boundaries=None):
@@ -58,24 +91,17 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
         if not SRC.exists():
             subprocess.run(['git', 'clone', '--no-checkout', 'https://github.com/spring-projects/spring-petclinic.git', str(SRC)], check=True)
             subprocess.run(['git', '-C', SRC, 'checkout', '--detach', REV], check=True)
-        if not (ROOT / 'jdk').exists():
-            homes = list(Path('/Library/Java/JavaVirtualMachines').glob('*/Contents/Home'))
-            homes += list((BIN / 'mac_spring_petclinic_resources').glob('microsoft-jdk-*/Contents/Home'))
-            candidates = []
-            for home in homes:
-                release = (home / 'release').read_text() if (home / 'release').is_file() else ''
-                if 'IMPLEMENTOR="Microsoft"' in release and re.search(r'JAVA_VERSION="25[."]', release) and 'OS_ARCH="aarch64"' in release:
-                    candidates.append((not bool(re.search(r'JAVA_RUNTIME_VERSION="25(?:\.0\.0)?\+36', release)), str(home), home))
-            require(candidates, 'No Microsoft ARM64 JDK 25')
-            shutil.copytree(min(candidates)[2], ROOT / 'jdk', symlinks=True)
         for folder in ('home', 'tmp', 'm2', 'repository', 'logs'):
             (ROOT / folder).mkdir(exist_ok=True)
+    pin = json.loads(Path(__file__).with_name('paired-jdk.json').read_text())
+    jdk = paired_jdk(ROOT, pin, mode == 'prep')
     require(output('git', '-C', SRC, 'rev-parse', 'HEAD') == REV, 'Unexpected PetClinic revision')
     subprocess.run(['git', '-C', SRC, 'diff', '--quiet', 'HEAD', '--'], check=True)
-    env = dict(os.environ, JAVA_HOME=str(ROOT / 'jdk'), HOME=str(ROOT / 'home'), TMPDIR=str(ROOT / 'tmp'),
+    env = dict(os.environ, JAVA_HOME=str(jdk), HOBL_PAIRED_JAVA_RUNTIME=pin['runtime'],
+               HOME=str(ROOT / 'home'), TMPDIR=str(ROOT / 'tmp'),
                MAVEN_USER_HOME=str(ROOT / 'm2'), MAVEN_SKIP_RC='1',
                JAVA_TOOL_OPTIONS=f'-Duser.home={ROOT}/home -Djava.io.tmpdir={ROOT}/tmp',
-               PATH=f"{ROOT}/jdk/bin:{os.environ['PATH']}")
+               PATH=f"{jdk}/bin:{os.environ['PATH']}")
     wrapper = str(SRC / 'mvnw')
     repo_arg = f'-Dmaven.repo.local={ROOT}/repository'
     if mode == 'prep':
@@ -90,7 +116,7 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
     if phase_probe:
         src = Path(__file__).resolve().parent / 'phaseclock'
         bundle = folder / ('phaseclock-' + uuid.uuid4().hex)
-        java = ROOT / 'jdk/bin/java'
+        java = jdk / 'bin/java'
         subprocess.run([java, src / 'BuildPhaseBundle.java', src, ROOT / 'repository', bundle], env=env, check=True)
         opts = env['JAVA_TOOL_OPTIONS'] + f' "-javaagent:{bundle}/phase-agent.jar=full:'
         build_env = dict(env, JAVA_TOOL_OPTIONS=opts + 'package"')
@@ -125,6 +151,8 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False):
         shutil.copyfile(SRC / 'target/jacoco.exec', bundle / 'jacoco.exec')
     for report in reports:
         props = {p.get('name'): p.get('value') for p in ET.parse(report).findall('./properties/property')}
+        check_fork_jdk(props, pin)
+        require(Path(props['java.home']).resolve() == jdk.resolve(), f'Unexpected fork home: {props["java.home"]}')
         for key in ('java.home', 'user.home', 'java.io.tmpdir', 'localRepository', 'basedir',
                     'java.class.path', 'surefire.test.class.path', 'surefire.real.class.path'):
             for entry in props[key].rstrip(':').split(':'):

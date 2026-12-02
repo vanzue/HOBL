@@ -1,7 +1,9 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,6 +16,57 @@ spec.loader.exec_module(instruments)
 spec = importlib.util.spec_from_file_location('pmu', path.with_name('petclinic_pmu.py'))
 pmu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pmu)
+with patch.object(sys, 'path', [str(path.parents[4] / 'scenarios/windows/spring_petclinic'), *sys.path]):
+    import pmu_audit as windows
+    from pmu_etl import Run
+
+
+class WindowsPmuTests(unittest.TestCase):
+    def fixture(self):
+        t = SimpleNamespace(start=0, end=310_000_000, frequency=10_000_000,
+                            names=['InstructionRetired', 'CycleCount'], gaps={41: [], 42: []},
+                            status={13: {9: 0, 7: 0}, 19: {9: 0, 7: 0}}, runs={41: [], 42: []})
+        blocks = []
+        for phase, age in [('early', 1), ('rewake', 5), ('late', 25)]:
+            tick = age * t.frequency
+            for cpu, tid in [(13, 41), (19, 42)]:
+                for n, crc in [(0, 0), (32, 1497695301), (64, 3001757933)]:
+                    blocks.append(dict(phase=phase, cpu=cpu, tid=tid, repetitions=n, crc=crc,
+                                       start_qpc=tick, end_qpc=tick+900, frequency=t.frequency))
+                    t.runs[tid].append(Run(cpu, tid, tick+10, tick+850, (20, 10), (520+n*800, 700+n*300)))
+                    tick += 1000
+        return t, {'InstructionRetired': 9, 'CycleCount': 7}, blocks
+
+    def test_native_gate_checks_both_cores_and_empty_corrected_scaling(self):
+        t, sources, blocks = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            windows.canary(t, sources, blocks, out)
+            rows = windows.read(out / 'canary-summary.tsv', '\t')
+            self.assertEqual(len(rows), 18)
+            self.assertEqual({r['instruction_ratio_2N_N'] for r in rows}, {'2.0'})
+            last = t.runs[42][-1]
+            t.runs[42][-1] = last._replace(right=(last.right[0]//2, last.right[1]))
+            with self.assertRaisesRegex(ValueError, 'late/CPU19'):
+                windows.canary(t, sources, blocks, out)
+            t.runs[42][-1] = last
+            t.status[19][7] = last.start  # still-increasing slots after last-good cannot pass
+            with self.assertRaisesRegex(ValueError, 'late/CPU19'):
+                windows.canary(t, sources, blocks, out)
+            self.assertEqual(windows.read(out / 'canary-intervals.tsv', '\t')[-1]['reason'], 'post-last-good')
+
+    def test_boundary_missing_status_and_clock_disagreement_do_not_produce_counts(self):
+        t, sources, _ = self.fixture()
+        r = t.runs[41][0]
+        for lo, missing, reason in [(r.start+1, False, 'boundary'), (r.start, True, 'missing-source-status')]:
+            if missing:
+                del t.status[13][9]
+            row, ledger = windows.measure(t, sources, 41, lo, r.end, 'first')
+            self.assertEqual(ledger[0]['reason'], reason)
+            self.assertIsNone(row['instructions'])
+            self.assertIsNone(row['cpi'])
+        with self.assertRaisesRegex(ValueError, 'clock uncertainty'):
+            windows.measure(t, sources, 41, r.start, r.end, 'first', alternate=[(r.start+1, r.end+1)])
 
 
 class InstrumentsTests(unittest.TestCase):

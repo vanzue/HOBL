@@ -60,6 +60,9 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             self._upload(os.path.join('scenarios', 'macos', self.module, self.resources, recorder),
                          self.dut_exec_path, check_modified=False)
             self.recorder = f'{self.dut_exec_path}/{recorder}'
+            if self.pmu_smoke:
+                self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'paired-jdk.json'),
+                             self.dut_exec_path, check_modified=False)
             if self.xcode_prepare_only:
                 self._call(['/usr/bin/python3', f'"{self.recorder}" prepare-only'],
                            fail_on_exception=False, timeout=7200)
@@ -70,6 +73,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                 raise ValueError('JFR diagnostics require collection outside training')
             source = os.path.join('scenarios', 'macos', self.module, self.resources)
             self._upload(os.path.join(source, 'petclinic_full_local.py'), self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'paired-jdk.json'),
+                         self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             self.runner = f'{self.dut_exec_path}/petclinic_full_local.py'
             if self.paired:

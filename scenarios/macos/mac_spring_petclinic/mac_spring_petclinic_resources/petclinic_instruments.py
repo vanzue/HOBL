@@ -1,6 +1,7 @@
 """Prepare Instruments outside measurement; record CPU and named file I/O in one pass."""
 import ctypes
 import csv
+import json
 import os
 from pathlib import Path
 import shutil
@@ -210,7 +211,9 @@ def pmu_smoke(java, data):
 
 def main(args):
     if sys.platform == 'darwin' and args == ['pmu-smoke']:
-        pmu_smoke(Path(__file__).resolve().parent / 'petclinic-full-main-6feeae0/jdk/bin/java',
+        root = Path(__file__).resolve().parent
+        runtime = json.loads((root / 'paired-jdk.json').read_text())['runtime']
+        pmu_smoke(root / 'petclinic-full-main-6feeae0' / ('jdk-' + runtime) / 'bin/java',
                   Path('/Users/Shared/hobl_data'))
         return
     pmu = args[-1:] == ['--pmu']

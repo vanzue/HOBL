@@ -60,6 +60,10 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
             else if (phase.equals("test") && (cmd.contains("surefirebooter-") ||
                      cmd.startsWith("org.apache.maven.surefire.booter.ForkedBooter "))) role = "fork";
             else return; // Wrapper helpers are not the Maven or Surefire JVM.
+            String expected = System.getenv("HOBL_PAIRED_JAVA_RUNTIME");
+            if (expected != null && (!expected.equals(System.getProperty("java.runtime.version"))
+                    || !"Microsoft".equals(System.getProperty("java.vendor")) || !"aarch64".equals(System.getProperty("os.arch"))))
+                throw new IllegalStateException("Wrong " + role + " JVM: " + System.getProperty("java.vm.version"));
             if (role.equals("fork") && java.lang.management.ManagementFactory.getRuntimeMXBean()
                     .getInputArguments().stream().noneMatch(s -> s.startsWith("-javaagent:") &&
                     s.contains("org.jacoco.agent-0.8.13-runtime.jar")))

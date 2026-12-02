@@ -3,7 +3,7 @@
   <Profiles>
     <SystemCollector Id="Kernel" Name="NT Kernel Logger"/>
     <SystemProvider Id="Switches">
-      <Keywords><Keyword Value="CSwitch"/></Keywords>
+      <Keywords><Keyword Value="ProcessThread"/><Keyword Value="CSwitch"/></Keywords>
     </SystemProvider>
     <HardwareCounter Id="ArmCounters" Strict="true">
       <Counters><Counter Value="InstructionRetired"/><Counter Value="CycleCount"/></Counters>

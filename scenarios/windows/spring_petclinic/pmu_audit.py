@@ -1,0 +1,196 @@
+"""Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|petclinic."""
+import csv
+import re
+import sys
+import zlib
+from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from .pmu_etl import Trace
+else:
+    from pmu_etl import Trace
+
+
+def read(path, sep=','):
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        return list(csv.DictReader(stream, delimiter=sep))
+
+
+def write(path, rows):
+    with path.open('w', encoding='utf-8', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0], delimiter='\t')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def filetime(s):
+    whole, fraction = re.fullmatch(r'(.{19})(?:\.(\d{1,9}))?Z', s).groups()
+    delta = datetime.fromisoformat(whole) - datetime(1601, 1, 1)
+    ns = int((fraction or '').ljust(9, '0'))
+    if ns % 100:
+        raise ValueError(f'JFR endpoint not on a Windows QPC tick: {s}')
+    return (delta.days * 86400 + delta.seconds) * 10_000_000 + ns // 100
+
+
+def membership(runs, lo, hi):
+    return [(r, r.start < lo or r.end > hi) for r in runs if r.end > lo and r.start < hi]
+
+
+def measure(trace, sources, tid, lo, hi, label, core=None, alternate=()):
+    runs = trace.runs[tid]
+    selection = membership(runs, lo, hi)
+    for left, right in [(lo, hi), *alternate]:
+        if not trace.start <= left < right <= trace.end or any(
+                b > left and a < right for a, b in trace.gaps[tid]):
+            raise ValueError(f'{label}: clock outside ETL or broken target CSwitch continuity')
+        if membership(runs, left, right) != selection:
+            raise ValueError(f'{label}: JFR clock uncertainty changes interval membership')
+    ins = cyc = covered = scheduled = accepted = edges = rejected = 0
+    ledger = []
+    for r, boundary in selection:
+        overlap = min(hi, r.end) - max(lo, r.start)
+        scheduled += overlap
+        cuts = [trace.status[r.cpu].get(sources[n]) for n in trace.names]
+        if core is not None and r.cpu != core:
+            raise ValueError(f'{label}: expected CPU {core}, observed {r.cpu}')
+        if boundary:
+            reason = 'boundary'
+            edges += 1
+        elif None in cuts:
+            reason = 'missing-source-status'
+        elif any(t and r.end > t for t in cuts):
+            reason = 'post-last-good'
+        elif r.left is None or r.right is None:
+            reason = 'missing-snapshot'
+        elif r.end <= r.start or any(b <= a for a, b in zip(r.left, r.right)):
+            reason = 'nonmonotone'
+        else:
+            reason = 'accepted'
+        di = dc = None
+        if reason == 'accepted':
+            vals = dict(zip(trace.names, (b-a for a, b in zip(r.left, r.right))))
+            di, dc = vals['InstructionRetired'], vals['CycleCount']
+            ins += di
+            cyc += dc
+            accepted += 1
+            covered += r.end - r.start
+        elif not boundary:
+            rejected += 1
+        ledger.append(dict(window=label, tid=tid, cpu=r.cpu, start_qpc=r.start, end_qpc=r.end,
+                           overlap_ticks=overlap, reason=reason, last_good_instructions=cuts[trace.names.index('InstructionRetired')],
+                           last_good_cycles=cuts[trace.names.index('CycleCount')], instructions=di, cycles=dc))
+    ms = covered * 1000 / trace.frequency
+    return dict(window=label, tid=tid, start_qpc=lo, end_qpc=hi, wall_ms=(hi-lo)*1000/trace.frequency,
+                scheduled_ms=scheduled*1000/trace.frequency, covered_ms=ms,
+                scheduled_coverage_pct=100*covered/scheduled if scheduled else None,
+                accepted=accepted, boundaries=edges, excluded=rejected, instructions=ins if accepted else None,
+                cycles=cyc if accepted else None, cpi=cyc/ins if ins else None,
+                instructions_per_covered_ms=ins/ms if ms else None, cycles_per_covered_ms=cyc/ms if ms else None,
+                effective_ghz=cyc/(ms*1e6) if ms else None), ledger
+
+
+def canary(trace, sources, blocks, folder):
+    expected = {(p, c, n) for p in ('early', 'rewake', 'late') for c in (13, 19) for n in (0, 32, 64)}
+    keys = [(r['phase'], int(r['cpu']), int(r['repetitions'])) for r in blocks]
+    if len(keys) != len(expected) or set(keys) != expected:
+        raise ValueError('Missing or duplicated canary blocks')
+    workers = {(int(r['cpu']), int(r['tid'])) for r in blocks}
+    if len(workers) != 2 or len({tid for _, tid in workers}) != 2 or any(
+            int(a['end_qpc']) > int(b['start_qpc']) for a, b in zip(blocks, blocks[1:])):
+        raise ValueError('Unexpected worker identity or overlapping canary blocks')
+    crc, checksums, zeros = 0, {0: 0}, bytes(1024 * 1024)
+    for n in range(1, 65):
+        crc = zlib.crc32(zeros, crc)
+        if n in (32, 64):
+            checksums[n] = crc
+    rows, ledger, groups = [], [], {}
+    for (phase, cpu, n), r in zip(keys, blocks):
+        lo, hi = int(r['start_qpc']), int(r['end_qpc'])
+        if int(r['frequency']) != trace.frequency or int(r['crc']) != checksums[n]:
+            raise ValueError('Canary QPC frequency or native workload checksum mismatch')
+        row, entries = measure(trace, sources, int(r['tid']), lo, hi, f'{phase}-{cpu}-{n}', core=cpu)
+        row.update(phase=phase, cpu=cpu, repetitions=n, crc=int(r['crc']),
+                   trace_age_s=(lo-trace.start)/trace.frequency)
+        groups.setdefault((phase, cpu), {})[n] = row
+        rows.append(row)
+        ledger.extend(entries)
+    failed = []
+    for (phase, cpu), group in groups.items():
+        empty, one, two = (group[n] for n in (0, 32, 64))
+        complete = all(x['accepted'] and not (x['excluded'] or x['boundaries'])
+                       and x['scheduled_coverage_pct'] >= 90 for x in group.values())
+        age_lo, age_hi = {'early': (0, 4), 'rewake': (4, 15), 'late': (24, 30)}[phase]
+        timing = all(age_lo <= x['trace_age_s'] and x['trace_age_s'] + x['wall_ms']/1000 <= age_hi
+                     for x in group.values())
+        ratio = None
+        if complete and one['instructions'] > empty['instructions']:
+            ratio = (two['instructions'] - empty['instructions']) / (one['instructions'] - empty['instructions'])
+        ok = timing and ratio is not None and 1.9 <= ratio <= 2.1
+        if not ok:
+            failed.append(f'{phase}/CPU{cpu}')
+        for x in group.values():
+            x.update(instruction_ratio_2N_N=ratio, timing_ok=timing, group_pass=ok)
+    write(folder / 'canary-summary.tsv', rows)
+    if ledger:
+        write(folder / 'canary-intervals.tsv', ledger)
+    if failed:
+        raise ValueError('Canary rejected ' + ', '.join(failed) + '; see canary-summary.tsv')
+
+
+def petclinic(trace, sources, windows, clocks, folder):
+    rows, ledger = [], []
+    if len(windows) != 2 or len(clocks) != 2:
+        raise ValueError('Expected two separate JFR build windows and clock cross-checks')
+    for i, w in enumerate(sorted(windows, key=lambda x: filetime(x['start_utc'])), 1):
+        lo, hi = [filetime(w[key]) - trace.offset for key in ('start_utc', 'end_utc')]
+        c, = [c for c in clocks if (c['span_id'], c['os_tid']) == (w['span_id'], w['os_tid'])]
+        if hi-lo != int(c['duration_ticks']) or (hi-lo)*100 != int(w['wall_ns']):
+            raise ValueError('JFR duration inconsistent with QPC')
+        alts = [(int(c['start_ticks']) + int(c[key]), int(c['start_ticks']) + int(c[key]) + hi-lo)
+                for key in ('min_offset', 'max_offset')]
+        row, entries = measure(trace, sources, int(w['os_tid']), lo, hi, f'build-{i}', alternate=alts)
+        cpu_ms = int(w['thread_cpu_ns'])/1e6
+        row.update(call=i, span_id=w['span_id'], pid=w['pid'], start_utc=w['start_utc'], end_utc=w['end_utc'],
+                   jfr_cpu_ms=cpu_ms, jfr_coverage_pct=100*row['covered_ms']/cpu_ms if cpu_ms else None)
+        row['coverage_pass'] = min(row['jfr_coverage_pct'] or 0, row['scheduled_coverage_pct'] or 0) >= 90
+        rows.append(row)
+        ledger.extend(entries)
+    write(folder / 'hibernate-pmu.tsv', rows)
+    if ledger:
+        write(folder / 'hibernate-intervals.tsv', ledger)
+    if not rows[0]['coverage_pass']:
+        raise ValueError('First build has insufficient valid coverage; see hibernate-pmu.tsv (partial counts only)')
+
+
+def audit(result, stage):
+    folder = result / ('pmu-' + stage)
+    text = (folder / 'sources.txt').read_text(encoding='utf-8-sig')
+    pairs = re.findall(r'(?m)^\s*(\d+)\s+(CycleCount|InstructionRetired)\s+', text)
+    sources = {name: int(source) for source, name in pairs}
+    if len(pairs) != 2 or len(sources) != 2 or len(set(sources.values())) != 2:
+        raise ValueError('The DUT did not report both distinct counter source IDs')
+    if stage == 'canary':
+        windows = read(folder / 'blocks.csv')
+        tid_key = 'tid'
+    else:
+        table, = result.glob('round-*/phaseclock/hibernate-windows.tsv')
+        windows = read(table, '\t')
+        tid_key = 'os_tid'
+    pid, = {int(w['pid']) for w in windows}
+    trace = Trace(folder / (stage + '.etl'), pid, {int(w[tid_key]) for w in windows})
+    write(folder / 'counter-status.tsv', [dict(cpu=cpu, slot=i, name=n, source=sources[n],
+            last_good_qpc=trace.status[cpu].get(sources[n])) for cpu in range(trace.cpus)
+            for i, n in enumerate(trace.names)])
+    (folder / 'clock.txt').write_text(f'frequency={trace.frequency}\nfiletime_minus_qpc={trace.offset}\n'
+                                      f'raw_and_UTC_switch_anchors={trace.anchors}\n', encoding='utf-8')
+    if stage == 'canary':
+        canary(trace, sources, windows, folder)
+    else:
+        petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[2] not in ('canary', 'petclinic'):
+        sys.exit(__doc__)
+    audit(Path(sys.argv[1]), sys.argv[2])

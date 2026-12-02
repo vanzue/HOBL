@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
     [Parameter(Mandatory)][ValidateSet('Prep','Run')][string]$Mode,
-    [switch]$HibernateProbe
+    [switch]$HibernateProbe,
+    [switch]$ValidatedPmu
 )
 $ErrorActionPreference = 'Stop'
 $volume = [IO.DriveInfo]::new("${workspaceDrive}:\")
@@ -13,7 +14,8 @@ $rev = '6feeae0f13e0e258eedc99832416b42bb13779b1'
 $root = Join-Path $volume.RootDirectory 'hobl-petclinic-paired'
 $src = Join-Path $root 'spring-petclinic'
 $repo = Join-Path $root 'm2\repository'
-$jdk = Join-Path $root 'jdk'
+. (Join-Path $PSScriptRoot 'paired-jdk.ps1')
+$pin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'paired-jdk.json') | ConvertFrom-Json
 $git = Join-Path $root 'git'
 $marker = Join-Path $root '.hobl-paired-v1'
 $data = "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data"
@@ -42,20 +44,8 @@ if (Get-ChildItem -LiteralPath $root -Force -Recurse -Attributes ReparsePoint | 
 foreach ($key in 'MAVEN_OPTS','MAVEN_ARGS','JAVA_TOOL_OPTIONS','_JAVA_OPTIONS','JDK_JAVA_OPTIONS','MAVEN_EXT_CLASS_PATH') {
     if ([Environment]::GetEnvironmentVariable($key)) { throw " ERROR - Unexpected $key in paired experiment" }
 }
+$jdk = Get-PairedJdk $root $pin $isPrep
 if ($isPrep) {
-    if (!(Test-Path -LiteralPath "$jdk\bin\javac.exe")) {
-        $candidates = @($env:JAVA_HOME)
-        $java = Get-Command java.exe -ErrorAction SilentlyContinue
-        if ($java) { $candidates += Split-Path (Split-Path $java.Source) }
-        $candidates += (Get-ChildItem (Join-Path $env:ProgramFiles 'Microsoft') -Directory -Filter 'jdk-25*' -ErrorAction SilentlyContinue).FullName
-        $installed = $candidates | Where-Object {
-            $_ -and (Test-Path -LiteralPath "$_\bin\javac.exe") -and (Test-Path -LiteralPath "$_\release") -and
-            (Select-String -Quiet -LiteralPath "$_\release" -Pattern '^IMPLEMENTOR="Microsoft"') -and
-            (Select-String -Quiet -LiteralPath "$_\release" -Pattern '^JAVA_VERSION="25[."]')
-        } | Select-Object -First 1
-        if (!$installed) { throw ' ERROR - Install Microsoft JDK 25 on the DUT before paired prep' }
-        Copy-ToolTree $installed $jdk
-    }
     if (!(Test-Path -LiteralPath "$git\cmd\git.exe")) {
         $gitRoot = Split-Path (Split-Path (Get-Command git.exe -CommandType Application).Source)
         if (!(Test-Path "$gitRoot\cmd\git.exe")) { throw " ERROR - Git installation not found: $gitRoot" }
@@ -66,6 +56,7 @@ if ($isPrep) {
     }
 }
 $env:JAVA_HOME = $jdk
+$env:HOBL_PAIRED_JAVA_RUNTIME = $pin.runtime
 $env:MAVEN_USER_HOME = "$root\m2"
 $env:MAVEN_SKIP_RC = '1'
 $env:TEMP = $env:TMP = "$root\tmp"
@@ -123,7 +114,9 @@ $env:JAVA_TOOL_OPTIONS = $stock
 $clocks | Set-Content "$probe\commands.csv"
 foreach ($role in 'package','test','fork') {
     $readArgs = @("$probe\$role.jfr", $role)
-    if ($HibernateProbe -and $role -eq 'fork') { $readArgs += '--hibernate' }
+    if ($HibernateProbe -and $role -eq 'fork') {
+        $readArgs += $(if ($ValidatedPmu) { '--windows-pmu' } else { '--hibernate' })
+    }
     & $java -cp "$probe\classes" ReadPhases @readArgs > "$probe\$role-spans.tsv"
     Assert-Exit "Validating $role JFR"
 }
@@ -133,6 +126,10 @@ if (!$reports.Count -or !(Select-String -Quiet -LiteralPath "$round\test.log" -P
 foreach ($report in $reports) {
     $props = @{}
     foreach ($p in ([xml](Get-Content $report.FullName -Raw)).testsuite.properties.property) { $props[$p.name] = $p.value }
+    if ($props['java.runtime.version'] -cne $pin.runtime -or $props['java.vendor'] -cne 'Microsoft' -or
+        $props['os.arch'] -cne 'aarch64' -or $props['java.home'] -ne $jdk) {
+        throw " ERROR - Wrong Surefire JDK in $($report.Name): $($props['java.runtime.version']) at $($props['java.home'])"
+    }
     foreach ($key in 'java.home','java.io.tmpdir','user.home','basedir','localRepository','java.class.path','surefire.real.class.path','surefire.test.class.path') {
         if (!$props[$key]) { throw " ERROR - Missing $key in $($report.Name)" }
         foreach ($path in $props[$key].TrimEnd(';').Split(';')) {

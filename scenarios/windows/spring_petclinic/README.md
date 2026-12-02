@@ -17,14 +17,19 @@ records separate package/test/fork JFRs. Command wall times cover offline
 recorder startup/finalization, reporting and archiving are outside the timers.
 Recording/probe overhead *during* the workload is included.
 
-Windows requires a ready E: ReFS volume, Microsoft JDK 25 and Git; it creates
+Paired prep stages the SHA-256-pinned Microsoft ARM64 JDK `25.0.5.0.2+1-LTS`
+from `scenarios/common/petclinic_trace/paired-jdk.json` on both platforms.
+Maven, the actual Surefire JVM and all test report properties must match it.
+Existing system JDKs and other scenarios are not changed.
+
+Windows requires a ready E: ReFS volume and Git; it creates
 an isolated source checkout, JDK, Git, Maven wrapper/repository, home and temp
 on that volume. It checks actual fork properties and writes `placement.txt`.
 The scenario adds `petclinic_cpu_file.wprp` to the framework's existing WPR
 session (CPU stacks, scheduler, disk and **named file reads/writes**); no extra
 `etl_trace` tool is needed. The ETL is saved in the normal result directory.
 
-Mac requires local APFS, Git and Microsoft ARM64 JDK 25. **Before measurement**
+Mac requires local APFS and Git. **Before measurement**
 it discovers full Xcode, completes necessary first-launch setup, or installs
 Xcode once through the signed-in lab account's `mas` (existing Homebrew if
 needed). Already usable Xcode is never reinstalled or upgraded. The account
@@ -171,3 +176,31 @@ multiplexing on both devices. Align native clocks to the JFR time windows,
 keep the same PID/TID, difference same-core snapshots only, and report
 boundary slices not fully inside a window separately. If attribution or
 coverage cannot be established, leave instructions/cycles/CPI unavailable.
+
+### One-job Windows PMU validation (N1X)
+
+Use the paired Windows overrides above with `hibernate_probe=1`, `hibernate_pmu=1`
+and `pmu_mode=validated` (all prefixed `spring_petclinic:`). **Replace**, do not
+append to, the tool list: `global:tools="auto_recharge display audio_volume run_report power_mode"`.
+Do not enable `power_light` or `etl_trace`. The scenario owns two sequential
+file-mode WPR sessions using only `ProcessThread`, `CSwitch` and the two counters.
+It refuses to take over an existing PMC session. No affinity or tier restriction
+is applied to Maven or the fork.
+
+Before any Maven prep, a native CRC workload runs on cores 13 and 19, with
+empty, N and 2N blocks early, after a wake, and at 24-30 seconds. Each core and
+phase must have at least 90% scheduled coverage. Instruction scaling is tested
+only on completely covered blocks: `(I2N-I0)/(IN-I0)` must be 1.9-2.1.
+Failure preserves `pmu-canary` and skips PetClinic. A pass starts paired prep,
+then collects a **new** ETL in `pmu-petclinic`. Raw ETLs, source IDs, WPR
+commands/session listings, per-core cutoffs, and interval decisions are retained.
+The first build must cover at least 90% of both scheduled and JFR thread CPU;
+the second build has its own row and does not invalidate the first. Even a pass
+reports counts only for the covered time; effective GHz is cycles/covered time.
+
+Replay either stage on a 64-bit Windows host, using its job result directory:
+
+```powershell
+python scenarios\windows\spring_petclinic\pmu_audit.py $runDir canary
+python scenarios\windows\spring_petclinic\pmu_audit.py $runDir petclinic
+```

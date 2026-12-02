@@ -61,7 +61,48 @@ class ReadPhases {
         };
         for (String name : required) if (seen.stream().noneMatch(n -> n.endsWith("." + name)))
             throw new IllegalStateException("Missing measured method: " + name);
-        if (args.length == 3 && args[2].equals("--hibernate")) exportHibernate(source, pid);
+        if (args.length == 3 && Set.of("--hibernate", "--windows-pmu").contains(args[2])) {
+            exportHibernate(source, pid);
+            if (args[2].equals("--windows-pmu")) exportWindowsClock(source, pid);
+        }
+    }
+
+    static void exportWindowsClock(Path source, long pid) throws Exception {
+        var offsets = new LongSummaryStatistics();
+        var flags = new HashMap<String, String>();
+        var windows = new ArrayList<long[]>();
+        boolean surefire = false;
+        try (var f = new RecordingFile(source)) {
+            while (f.hasMoreEvents()) {
+                var e = f.readEvent();
+                switch (e.getEventType().getName()) {
+                    case "jdk.JVMInformation" -> surefire |= e.getLong("pid") == pid
+                        && e.getString("javaArguments").contains("surefirebooter-");
+                    case "jdk.BooleanFlag", "jdk.LongFlag" -> {
+                        if ("Default".equals(e.getString("origin")))
+                            flags.put(e.getString("name"), String.valueOf((Object)e.getValue("value")));
+                    }
+                    case "hobl.ClockAnchor" -> {
+                        if (e.getLong("pid") != pid) throw new IllegalStateException("Mixed clock anchors");
+                        offsets.accept(e.getLong("monotonicNs") / 100 - e.getLong("startTime"));
+                    }
+                    case "hobl.Phase" -> {
+                        if ("fork".equals(e.getString("role")) && e.getString("operation")
+                                .startsWith("org.hibernate.boot.internal.SessionFactoryBuilderImpl::build()"))
+                            windows.add(new long[]{e.getLong("id"), e.getThread().getOSThreadId(),
+                                e.getLong("startTime"), e.getLong("duration")});
+                    }
+                }
+            }
+        }
+        if (!surefire || offsets.getCount() < 2 || !"true".equals(flags.get("TieredCompilation"))
+                || !"4".equals(flags.get("TieredStopAtLevel")))
+            throw new IllegalStateException("Expected a default-tiered Surefire fork with clock anchors");
+        try (var out = Files.newBufferedWriter(source.resolveSibling("hibernate-qpc.tsv"))) {
+            out.write("span_id\tos_tid\tstart_ticks\tduration_ticks\tmin_offset\tmax_offset\n");
+            for (var w : windows)
+                out.write(w[0]+"\t"+w[1]+"\t"+w[2]+"\t"+w[3]+"\t"+offsets.getMin()+"\t"+offsets.getMax()+"\n");
+        }
     }
 
     record Window(long id, long tid, java.time.Instant start, java.time.Instant end, long cpu) {}
