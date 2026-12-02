@@ -5,11 +5,11 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 if __package__:
-    from .verify_attribution import CodeMap, add_operation_counts, mac_samples
+    from .verify_attribution import CodeMap, add_operation_counts, mac_samples, verify_canary
 else:
-    from verify_attribution import CodeMap, add_operation_counts, mac_samples
+    from verify_attribution import CodeMap, add_operation_counts, mac_samples, verify_canary
 
 
 path = (Path(__file__).resolve().parents[2] / 'scenarios/macos/mac_spring_petclinic/'
@@ -20,6 +20,9 @@ spec.loader.exec_module(instruments)
 spec = importlib.util.spec_from_file_location('pmu', path.with_name('petclinic_pmu.py'))
 pmu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pmu)
+spec = importlib.util.spec_from_file_location('runner', path.with_name('petclinic_full_local.py'))
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
 with patch.object(sys, 'path', [str(path.parents[4] / 'scenarios/windows/spring_petclinic'), *sys.path]):
     import pmu_audit as windows
     from pmu_etl import Run
@@ -51,13 +54,69 @@ class WindowsPmuTests(unittest.TestCase):
             self.assertEqual({r['instruction_ratio_2N_N'] for r in rows}, {'2.0'})
             last = t.runs[42][-1]
             t.runs[42][-1] = last._replace(right=(last.right[0]//2, last.right[1]))
-            with self.assertRaisesRegex(ValueError, 'late/CPU19'):
+            with self.assertRaisesRegex(ValueError, 'late/CPU19') as failure:
                 windows.canary(t, sources, blocks, out)
+            self.assertNotIsInstance(failure.exception, windows.CanaryCounterCutoff)
+            t.status[13][9] = t.runs[41][3].start
+            with self.assertRaises(ValueError) as mixed:
+                windows.canary(t, sources, blocks, out)
+            self.assertNotIsInstance(mixed.exception, windows.CanaryCounterCutoff)
             t.runs[42][-1] = last
             t.status[19][7] = last.start  # still-increasing slots after last-good cannot pass
-            with self.assertRaisesRegex(ValueError, 'late/CPU19'):
+            with self.assertRaisesRegex(windows.CanaryCounterCutoff, 'late/CPU19'):
                 windows.canary(t, sources, blocks, out)
             self.assertEqual(windows.read(out / 'canary-intervals.tsv', '\t')[-1]['reason'], 'post-last-good')
+
+    def test_control_and_rearm_are_bounded_and_only_for_stack_profile_cutoffs(self):
+        cut, bad = windows.CanaryCounterCutoff('last-good'), ValueError('bad stack')
+        first = call('canary', True)
+        control, retry = call('canary-control', False), call('canary-retry', True)
+        for stacks, outcomes, captures, winner in (
+                (True, [None], [first], 'canary'),
+                (False, [cut], [call('canary', False)], None),
+                (True, [bad], [first], None),
+                (True, [cut, cut], [first, control], None),
+                (True, [cut, None, cut], [first, control, retry], None),
+                (True, [cut, None, None], [first, control, retry], 'canary-retry')):
+            with self.subTest(captures=captures, winner=winner), patch.object(windows, 'audit', side_effect=outcomes) as audit:
+                root, capture = Path('result'), Mock()
+                if winner:
+                    self.assertEqual(windows.calibrate(root, capture, stacks), winner)
+                else:
+                    with self.assertRaises(type(outcomes[-1])):
+                        windows.calibrate(root, capture, stacks)
+                self.assertEqual(capture.call_args_list, captures)
+                self.assertEqual(audit.call_args_list, [call(root, c.args[0], stacks=c.args[1]) for c in captures])
+
+    def test_archived_control_cannot_replace_the_rearmed_stack_capture(self):
+        t, sources, blocks = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            initial, control, retry = (root / ('pmu-' + s) for s in windows.CANARIES)
+            initial.mkdir()
+            windows.canary(t, sources, blocks, initial)
+            stacks = [dict(window=f'cpu-{c}', verified=True) for c in (13, 19)]
+            windows.write(initial / 'caller-stacks.tsv', stacks)
+            verify_canary(root)
+            t.status[19][9] = t.runs[42][3].start
+            with self.assertRaises(windows.CanaryCounterCutoff):
+                windows.canary(t, sources, blocks, initial)
+            t.status[19][9] = 0
+            control.mkdir()
+            windows.canary(t, sources, blocks, control)
+            (control / 'clock.txt').write_text('sampled_profile_events=1\n')
+            with self.assertRaisesRegex(ValueError, 'Control ETL was not PMU-only'):
+                verify_canary(root)
+            (control / 'clock.txt').write_text('sampled_profile_events=0\n')
+            with self.assertRaises(FileNotFoundError):
+                verify_canary(root)
+            retry.mkdir()
+            windows.canary(t, sources, blocks, retry)
+            windows.write(retry / 'caller-stacks.tsv', stacks[:1])
+            with self.assertRaisesRegex(ValueError, 'missing targeted canary stacks'):
+                verify_canary(root)
+            windows.write(retry / 'caller-stacks.tsv', stacks)
+            verify_canary(root)
 
     def test_boundary_missing_status_and_clock_disagreement_do_not_produce_counts(self):
         t, sources, _ = self.fixture()
@@ -148,6 +207,25 @@ class WindowsPmuTests(unittest.TestCase):
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_paired_jdk_accepts_empty_property_but_still_checks_every_pin(self):
+        pin = {'runtime': '25.0.5.0.2+1-LTS', 'macos-aarch64.tar.gz': 'archive-digest'}
+        text = ('Property settings:\n    file.encoding = UTF-8\n    file.separator = /\n'
+                '    ftp.nonProxyHosts = localhost\n    http.nonProxyHosts = localhost\n'
+                '    java.class.path = \n    java.library.path = /a\n        /b\n'
+                f"    java.runtime.version = {pin['runtime']}\n    java.vendor = Microsoft\n"
+                '    os.arch = aarch64\nopenjdk version "25.0.5"')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jdk = root / ('jdk-' + pin['runtime'])
+            jdk.mkdir()
+            (jdk / '.hobl-sha256').write_text(pin['macos-aarch64.tar.gz'])
+            with patch.object(runner, 'output', return_value=text):
+                self.assertEqual(runner.paired_jdk(root, pin, False), jdk)
+            for value in (pin['runtime'], 'Microsoft', 'aarch64'):
+                with self.subTest(value=value), patch.object(runner, 'output', return_value=text.replace(value, '')), \
+                     self.assertRaisesRegex(RuntimeError, 'Wrong paired JDK'):
+                    runner.paired_jdk(root, pin, False)
+
     def test_time_profile_uses_target_kernel_tid_clock_margin_and_xml_refs(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)

@@ -223,6 +223,25 @@ def add_operation_counts(ops, intervals):
                   effective_GHz=c/covered if covered else None)
 
 
+def verify_canary(root):
+    folder = root / 'pmu-canary'
+    control, retry = root / 'pmu-canary-control', root / 'pmu-canary-retry'
+
+    def passed(path):
+        groups = rows(path / 'canary-summary.tsv')
+        require(len(groups) == 18, f'{path.name}: incomplete canary')
+        return all(r['group_pass'] == 'True' for r in groups)
+
+    if control.exists() or retry.exists():
+        require(not passed(folder) and passed(control), 'Recovery requires a rejected initial canary and a passing control')
+        require('sampled_profile_events=0' in (control / 'clock.txt').read_text().splitlines(),
+                'Control ETL was not PMU-only')
+        folder = retry
+    require(passed(folder), f'{folder.name}: canary did not pass')
+    require({r['window'] for r in rows(folder / 'caller-stacks.tsv') if r['verified'] == 'True'}
+            == {'cpu-13', 'cpu-19'}, f'{folder.name}: missing targeted canary stacks')
+
+
 def analyze(args):
     win = workload(args.windows, args.windows_plan, True)
     mac = workload(args.mac, args.mac_plan, False)
@@ -262,10 +281,7 @@ def analyze(args):
         symbols = None
         intervals = defaultdict(list)
         if windows:
-            canary = rows(root / 'pmu-canary' / 'canary-summary.tsv')
-            require(len(canary) == 18 and all(r['group_pass'] == 'True' for r in canary), 'Canary did not pass')
-            require({r['window'] for r in rows(root / 'pmu-canary' / 'caller-stacks.tsv') if r['verified'] == 'True'}
-                    == {'cpu-13', 'cpu-19'}, 'Missing targeted canary stacks')
+            verify_canary(root)
             module, = rows(pmu / 'jvm-image.tsv')
             require(int(module['pid']) == pid, 'Wrong JVM image owner')
             if args.image:

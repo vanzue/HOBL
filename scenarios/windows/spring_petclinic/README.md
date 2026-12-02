@@ -231,8 +231,17 @@ On Windows the CRC canary and subsequent PetClinic run each use one exclusive
 WPR session. Timer-driven `SampledProfile` stacks and loader events are added
 to the existing **two CSwitch counters**, not a third PMU interrupt source.
 The host requires loss-free raw playback, unchanged validity/scaling gates
-and verified stacks on both canary workers before it starts Maven. For a build
-sample, match the interrupted TID and the stack record's embedded QPC/PID/TID;
+and verified stacks on both canary workers before it starts Maven. If the
+only failure is ETW marking counter slices `post-last-good`, the job keeps
+`pmu-canary`, starts a fresh **PMU-only control** (`pmu-canary-control`), and
+only if that passes, rearms the **original counters + stacks** profile once
+(`pmu-canary-retry`). The control ETL must have no `SampledProfile` events.
+Each attempt runs all 18 blocks on the same cores. A
+failed control or retry stops before Maven; a control alone never qualifies
+the job. No attempts are pooled. Other failures and non-attribution jobs
+do not retry. The PetClinic ETL still has its own first-build coverage gate.
+
+For a build sample, match the interrupted TID and the stack record's embedded QPC/PID/TID;
 check the sampled IP against the leaf and the core against the scheduler.
 Unmatched samples remain visible. `jvm-image.tsv` is the actual fork's
 image base, size, checksum, timestamp and RSDS GUID/age. On Mac retain the
@@ -250,6 +259,9 @@ On a 64-bit Windows analysis host, with fresh output paths:
 
 ```powershell
 python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary --stacks
+# Only for a recovery path: the initial replay above is expected to reject.
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary-control
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary-retry --stacks
 python scenarios\windows\spring_petclinic\pmu_audit.py $winDir petclinic --stacks
 python utilities\petclinic\verify_attribution.py --windows $winDir --windows-plan $winId --mac $macDir --mac-plan $macId --out $newOut --image $jvmDll --pdb $jvmPdb --pdbutil $llvmPdbutil
 ```

@@ -52,7 +52,11 @@ def paired_jdk(root, pin, prepare):
             home.rename(dest)
     require((dest / '.hobl-sha256').read_text().strip() == sha, f'Unverified paired JDK: {dest}')
     result = output(dest / 'bin/java', '-XshowSettings:properties', '-version', stderr=subprocess.STDOUT)
-    settings = dict(line.strip().split(' = ', 1) for line in result.splitlines() if ' = ' in line)
+    settings = {}
+    for line in result.splitlines():
+        key, sep, value = line.partition(' = ')
+        if sep:
+            settings[key.strip()] = value.strip()
     check_fork_jdk(settings, pin)
     print(f"Paired JDK: {dest} (Microsoft {pin['runtime']}, aarch64; archive SHA-256 {sha})", flush=True)
     return dest

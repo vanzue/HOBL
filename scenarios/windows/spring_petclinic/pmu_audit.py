@@ -1,5 +1,6 @@
-"""Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|petclinic."""
+"""Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|canary-control|canary-retry|petclinic."""
 import csv
+import logging
 import re
 import sys
 import zlib
@@ -10,6 +11,13 @@ if __package__:
     from .pmu_etl import Trace
 else:
     from pmu_etl import Trace
+
+
+CANARIES = ('canary', 'canary-control', 'canary-retry')
+
+
+class CanaryCounterCutoff(ValueError):
+    """The only failed canary checks were blocks cut short by ETW's per-source last-good limit."""
 
 
 def read(path, sep=','):
@@ -121,6 +129,7 @@ def canary(trace, sources, blocks, folder):
         if n in (32, 64):
             checksums[n] = crc
     rows, ledger, groups = [], [], {}
+    cutoff_blocks = set()
     for (phase, cpu, n), r in zip(keys, blocks):
         lo, hi = int(r['start_qpc']), int(r['end_qpc'])
         if int(r['frequency']) != trace.frequency or int(r['crc']) != checksums[n]:
@@ -131,27 +140,35 @@ def canary(trace, sources, blocks, folder):
         groups.setdefault((phase, cpu), {})[n] = row
         rows.append(row)
         ledger.extend(entries)
+        reasons = {e['reason'] for e in entries}
+        if 'post-last-good' in reasons and reasons <= {'accepted', 'post-last-good'}:
+            cutoff_blocks.add(row['window'])
     failed = []
+    cutoff_only = True
     for (phase, cpu), group in groups.items():
         empty, one, two = (group[n] for n in (0, 32, 64))
-        complete = all(x['accepted'] and not (x['excluded'] or x['boundaries'])
-                       and x['scheduled_coverage_pct'] >= 90 for x in group.values())
+        incomplete = {x['window'] for x in group.values() if not x['accepted'] or x['excluded']
+                      or x['boundaries'] or x['scheduled_coverage_pct'] < 90}
         age_lo, age_hi = {'early': (0, 4), 'rewake': (4, 15), 'late': (24, 30)}[phase]
         timing = all(age_lo <= x['trace_age_s'] and x['trace_age_s'] + x['wall_ms']/1000 <= age_hi
                      for x in group.values())
         ratio = None
-        if complete and one['instructions'] > empty['instructions']:
+        if not incomplete and one['instructions'] > empty['instructions']:
             ratio = (two['instructions'] - empty['instructions']) / (one['instructions'] - empty['instructions'])
         ok = timing and ratio is not None and 1.9 <= ratio <= 2.1
         if not ok:
             failed.append(f'{phase}/CPU{cpu}')
+            cutoff_only = cutoff_only and timing and bool(incomplete) and incomplete <= cutoff_blocks
         for x in group.values():
             x.update(instruction_ratio_2N_N=ratio, timing_ok=timing, group_pass=ok)
     write(folder / 'canary-summary.tsv', rows)
     if ledger:
         write(folder / 'canary-intervals.tsv', ledger)
     if failed:
-        raise ValueError('Canary rejected ' + ', '.join(failed) + '; see canary-summary.tsv')
+        message = 'Canary rejected ' + ', '.join(failed)
+        if cutoff_only:
+            raise CanaryCounterCutoff(message + ' (post-last-good); see canary-intervals.tsv')
+        raise ValueError(message + '; see canary-summary.tsv')
 
 
 def petclinic(trace, sources, windows, clocks, folder, margin=0):
@@ -199,13 +216,16 @@ def petclinic(trace, sources, windows, clocks, folder, margin=0):
 
 
 def audit(result, stage, stacks=False):
+    if (stage not in (*CANARIES, 'petclinic') or (stage == 'canary-control' and stacks)
+            or (stage == 'canary-retry' and not stacks)):
+        raise ValueError(f'Unexpected PMU stage/stack mode: {stage}, stacks={stacks}')
     folder = result / ('pmu-' + stage)
     text = (folder / 'sources.txt').read_text(encoding='utf-8-sig')
     pairs = re.findall(r'(?m)^\s*(\d+)\s+(CycleCount|InstructionRetired)\s+', text)
     sources = {name: int(source) for source, name in pairs}
     if len(pairs) != 2 or len(sources) != 2 or len(set(sources.values())) != 2:
         raise ValueError('The DUT did not report both distinct counter source IDs')
-    if stage == 'canary':
+    if stage in CANARIES:
         windows = read(folder / 'blocks.csv')
         tid_key = 'tid'
     else:
@@ -218,9 +238,18 @@ def audit(result, stage, stacks=False):
             last_good_qpc=trace.status[cpu].get(sources[n])) for cpu in range(trace.cpus)
             for i, n in enumerate(trace.names)])
     (folder / 'clock.txt').write_text(f'frequency={trace.frequency}\nfiletime_minus_qpc={trace.offset}\n'
-                                      f'raw_and_UTC_switch_anchors={trace.anchors}\n', encoding='utf-8')
-    if stage == 'canary':
-        canary(trace, sources, windows, folder)
+                                      f'raw_and_UTC_switch_anchors={trace.anchors}\n'
+                                      f'sampled_profile_events={trace.sampled_profiles}\n', encoding='utf-8')
+    if stage == 'canary-control' and trace.sampled_profiles:
+        raise ValueError(f'PMU-only control ETL contains {trace.sampled_profiles} SampledProfile events')
+    cutoff = None
+    if stage in CANARIES:
+        try:
+            canary(trace, sources, windows, folder)
+        except CanaryCounterCutoff as exc:
+            if not stacks:
+                raise
+            cutoff = exc  # Check the independent stack gate before classifying a recoverable failure.
     else:
         petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder,
                   margin=trace.frequency // 1000 if stacks else 0)
@@ -229,7 +258,7 @@ def audit(result, stage, stacks=False):
             from .pmu_stacks import collect
         else:
             from pmu_stacks import collect
-        if stage == 'canary':
+        if stage in CANARIES:
             bounds = [(f"cpu-{b['cpu']}", int(b['tid']), int(b['start_qpc']), int(b['end_qpc']))
                       for b in windows if int(b['repetitions']) > 0]
             required = {b[0] for b in bounds}
@@ -246,9 +275,29 @@ def audit(result, stage, stacks=False):
             raise ValueError('Missing on-core, leaf-verified timer stacks for ' + str(sorted(required)))
         if stage == 'petclinic' and len(modules) != 1:
             raise ValueError('No unique JVM image + RSDS identity for the actual Surefire PID')
+    if cutoff is not None:
+        raise cutoff
+
+
+def calibrate(result, capture, stacks):
+    def attempt(stage, with_stacks):
+        capture(stage, with_stacks)
+        audit(result, stage, stacks=with_stacks)
+
+    try:
+        attempt('canary', stacks)
+    except CanaryCounterCutoff as exc:
+        if not stacks:
+            raise
+        logging.warning('%s. Keeping rejected trace; checking a fresh PMU-only control before rearming stacks.', exc)
+    else:
+        return 'canary'
+    attempt('canary-control', False)
+    attempt('canary-retry', True)
+    return 'canary-retry'
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 3 or sys.argv[2] not in ('canary', 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
+    if len(sys.argv) < 3 or sys.argv[2] not in (*CANARIES, 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
         sys.exit(__doc__ + ' Add --stacks only for hibernate_attribution=1.')
     audit(Path(sys.argv[1]), sys.argv[2], stacks='--stacks' in sys.argv[3:])

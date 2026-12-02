@@ -85,6 +85,7 @@ class Trace:
         self.names, self.status = [], defaultdict(dict)
         self.runs, self.gaps = defaultdict(list), defaultdict(list)
         self.anchors = []
+        self.sampled_profiles = 0
         seen, owned, running = set(), {}, {}
         for raw in (True, False):
             first = last = None
@@ -93,10 +94,12 @@ class Trace:
             def event(r):
                 nonlocal first, last, count
                 op = r.op
-                if op not in (1, 2, 3, 4, 36, 48, 49):
+                if op not in (1, 2, 3, 4, 36, 46, 48, 49):
                     return
                 provider = bytes(r.provider)
-                if raw and provider == PERF and op == 48:
+                if raw and provider == PERF and op == 46:
+                    self.sampled_profiles += 1
+                elif raw and provider == PERF and op == 48:
                     data = C.string_at(r.data, r.length)
                     n, = struct.unpack_from('<I', data)
                     names = data[4:].decode('utf-16-le').split('\0')
