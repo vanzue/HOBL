@@ -28,7 +28,10 @@ def developer_dirs():
                                             *(str(p / 'Contents/Developer') for p in apps)])))
 
 
-def resolve(prepare, preflight=False):
+PMU_SCHEMA = 'kdebug-counters-with-kdebug-sample'
+
+
+def resolve(prepare, preflight=False, pmu=False):
     dirs = developer_dirs()
     full = [d for d in dirs if (Path(d) / 'usr/bin/xcodebuild').is_file()
             and (Path(d).parent / 'Info.plist').is_file()]
@@ -72,12 +75,18 @@ def resolve(prepare, preflight=False):
         if not exe:
             continue
         templates = {s.strip() for s in query([exe, 'list', 'templates'], env).splitlines()}
+        if pmu:
+            if 'CPU Counters' in templates:
+                return exe, env, ['--template', 'CPU Counters']
+            continue
         tools = {s.strip() for s in query([exe, 'list', 'instruments'], env).splitlines()}
         for cpu in ('Time Profiler', 'CPU Profiler'):
             if 'File Activity' in templates and cpu in tools:
                 return exe, env, ['--template', 'File Activity', '--instrument', cpu]
         if 'Time Profiler' in templates and 'File Activity' in tools:
             return exe, env, ['--template', 'Time Profiler', '--instrument', 'File Activity']
+    if pmu:
+        raise RuntimeError('Missing built-in CPU Counters Instruments template')
     raise RuntimeError('Full Xcode with both CPU profiling and File Activity is required. '
                        'Verify lab App Store authorization, first-launch setup and Instruments permissions.')
 
@@ -122,13 +131,11 @@ def capture(exe, env, instruments, path, command):
 def verify_tables(exe, env, trace, toc, pmu=False):
     schemas = {t.get('schema', '') for t in ET.parse(toc).iter('table')}
     verified = []
-    checks = [
+    checks = [('PMU', [PMU_SCHEMA] if PMU_SCHEMA in schemas else [])] if pmu else [
         ('CPU', sorted(s for s in schemas if s in ('time-profile', 'cpu-profile', 'time-sample'))),
         ('file I/O', sorted(s for s in schemas if 'file' in s and any(
             tag in s for tag in ('activ', 'access', 'operation', 'read', 'write', 'event', 'io')))),
     ]
-    if pmu:
-        checks.append(('PMU', sorted(s for s in schemas if 'counter' in s or 'pmc' in s)))
     for label, candidates in checks:
         for schema in candidates:
             xpath = f'/trace-toc/run/data/table[@schema="{schema}"]'
@@ -185,13 +192,7 @@ def main(args):
     if sys.platform != 'darwin' or not (preparing or
             len(args) >= 3 and args[0] == 'record' and args[3:] in ([], ['--hibernate'])):
         raise ValueError('On macOS use prepare, or record RUNNER LOOP')
-    exe, env, instruments = resolve(preparing, preflight=args == ['prepare-only'])
-    if pmu:
-        template = 'CPU Counters'
-        if template not in (line.strip() for line in query([exe, 'list', 'templates'], env).splitlines()):
-            raise RuntimeError(f'Missing built-in {template} Instruments template')
-        # Preserve the paired CPU and file activity instruments when changing the base template.
-        instruments = ['--template', template, '--instrument', instruments[1], '--instrument', instruments[3]]
+    exe, env, instruments = resolve(preparing, preflight=args == ['prepare-only'], pmu=pmu)
     print(f"Instruments: {exe}; {' '.join(instruments)}", flush=True)
     if preparing:
         if args == ['prepare-only']:
@@ -224,11 +225,13 @@ def main(args):
                 w['kernel_tid'] = tids[w['pid'], w['os_tid'], w['span_id']]
             raw = Path(tmp) / 'switches.xml'
             subprocess.run([exe, 'export', '--input', trace, '--xpath',
-                            '/trace-toc/run/data/table[@schema="kdebug-counters-with-kdebug-sample"]',
+                            f'/trace-toc/run/data/table[@schema="{PMU_SCHEMA}"]',
                             '--output', raw], env=env, check=True, timeout=600)
             counter_windows(raw, utc_ns(ET.parse(toc).findtext('.//start-date')), windows,
                             windows_file.with_name('hibernate-pmu.tsv'))
-        tables = verify_tables(exe, env, trace, toc, pmu)
+            tables = [f'PMU={PMU_SCHEMA}']
+        else:
+            tables = verify_tables(exe, env, trace, toc, pmu)
         (data / (name + '.tables.txt')).write_text('\n'.join(tables) + '\n')
 
 

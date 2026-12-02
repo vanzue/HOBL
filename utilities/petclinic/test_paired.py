@@ -17,6 +17,24 @@ spec.loader.exec_module(pmu)
 
 
 class InstrumentsTests(unittest.TestCase):
+    def test_pmu_uses_counter_template_without_file_or_profiler_instruments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / 'Contents/Developer'
+            (dev / 'usr/bin').mkdir(parents=True)
+            (dev / 'usr/bin/xcodebuild').touch()
+            (dev.parent / 'Info.plist').touch()
+            with patch.object(instruments, 'developer_dirs', return_value=[str(dev)]), \
+                 patch.object(instruments, 'query', side_effect=['xctrace', 'CPU Counters\nFile Activity']):
+                _, _, flags = instruments.resolve(False, pmu=True)
+            self.assertEqual(flags, ['--template', 'CPU Counters'])
+            toc = Path(tmp) / 'toc.xml'
+            toc.write_text(f'<data><table schema="{instruments.PMU_SCHEMA}"/></data>')
+            def export(command, stdout, **kwargs):
+                stdout.write(b'<data><row/></data>')
+            with patch.object(instruments.subprocess, 'run', side_effect=export):
+                self.assertEqual(instruments.verify_tables('xctrace', {}, Path(tmp), toc, True),
+                                 [f'PMU={instruments.PMU_SCHEMA}'])
+
     def test_pmu_slices_use_kernel_tid_and_exclude_edges_and_migrations(self):
         def row(sub, ms, core, tid, ins, cyc):
             return (f'<row><core>{core}</core><event-time>{ms * 1000000}</event-time>'
