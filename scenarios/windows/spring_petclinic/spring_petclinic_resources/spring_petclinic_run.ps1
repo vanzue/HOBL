@@ -4,23 +4,25 @@
 param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
-    [ValidateSet('powershell','pwsh')][string]$wrapperShell = 'powershell'
+    [ValidateSet('powershell','pwsh')][string]$wrapperShell = 'pwsh',
+    [ValidatePattern('^[A-Za-z]?$')][string]$workspaceDrive = '',
+    [ValidateSet('ReFS','NTFS')][string]$expectedFilesystem = 'ReFS',
+    [string]$workspaceRoot = ''
 )
 
+. "$PSScriptRoot\PetClinic-Environment.ps1"
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
+$data = if ($logFile) { Split-Path -Parent ([IO.Path]::GetFullPath($logFile)) } else { "$scriptDrive\hobl_data" }
 
-if (-not (Test-Path "$scriptDrive\hobl_data")) {
-    Write-Host " ERROR - Required directory not found: $scriptDrive\hobl_data" -ForegroundColor Red
-    Exit 1
-}
-if (-not (Test-Path "$scriptDrive\hobl_bin")) {
-    Write-Host " ERROR - Required directory not found: $scriptDrive\hobl_bin" -ForegroundColor Red
+if (-not (Test-Path -LiteralPath $data)) {
+    Write-Host " ERROR - Required directory not found: $data" -ForegroundColor Red
     Exit 1
 }
 
-$timeTraceFile = "$scriptDrive\hobl_data\result_time.trace"
+$timeTraceFile = "$data\result_time.trace"
 
 if (-not $logFile) { $logFile = "$scriptDrive\hobl_data\spring_petclinic_run.log" }
+$logFile = [IO.Path]::GetFullPath($logFile)
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -92,41 +94,18 @@ function check {
 Set-Content -Path $logFile -encoding utf8 "-- spring_petclinic_run started ($logSuffix version)"
 Write-RunPhaseMarker "phase.run_prep.start"
 
-$Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
-
-# Find the Microsoft JDK 25 installation dynamically
-$microsoftJdkBase = "${env:ProgramFiles}\Microsoft"
-$javaHome = $null
-
-if (Test-Path $microsoftJdkBase) {
-    # Look for any jdk-25.* directory
-    $jdkDirs = Get-ChildItem -Path $microsoftJdkBase -Directory -Filter "jdk-25.*" | Sort-Object Name -Descending
-    if ($jdkDirs.Count -gt 0) {
-        $javaHome = $jdkDirs[0].FullName
-        "Found Java 25 installation at: $javaHome" | log
+$context = Set-PetClinicEnvironment -WorkspaceDrive $workspaceDrive -ExpectedFilesystem $expectedFilesystem -WrapperShell $wrapperShell -Root $workspaceRoot
+$repo = $context.Repo
+$wrapper = $context.Wrapper
+$round = (New-Item -ItemType Directory -Path "$($context.Root)\logs\round-$([guid]::NewGuid())").FullName
+trap {
+    if ($round -and (Test-Path -LiteralPath $round)) {
+        Copy-Item -LiteralPath $round -Destination $data -Recurse -ErrorAction Continue
     }
+    break
 }
-
-if ($javaHome -and (Test-Path $javaHome)) {
-    $Env:JAVA_HOME = $javaHome
-    # Refresh PATH to include new Java
-    $Env:Path = "$Env:JAVA_HOME\bin;" + $Env:Path
-    "Set JAVA_HOME to: $javaHome" | log
-} else {
-    " ERROR - Could not find Java 25 installation in $microsoftJdkBase" | log
-    Exit 1
-}
-
-Set-Location (Join-Path $PSScriptRoot 'spring-petclinic') -ErrorAction Stop
-$repo = Join-Path $PSScriptRoot 'm2-repository'
-$wrapper = "$PSScriptRoot\experiment-wrapper\mvnw.cmd"
-if (!(Test-Path -LiteralPath $wrapper -PathType Leaf)) {
-    throw " ERROR - Missing experiment wrapper at $wrapper; re-run prep."
-}
-$shell = Get-Command "$wrapperShell.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (!$shell) { throw " ERROR - Requested wrapper shell $wrapperShell.exe not found on PATH." }
-$env:MVNW_PREFER_PWSH = if ($wrapperShell -eq 'pwsh') { 'true' } else { 'false' }
-"Maven wrapper shell: $($shell.Source)" | log
+"Maven wrapper shell: $($context.Shell)" | log
+"Round evidence: $round" | log
 
 # ============================================================================
 # Clean phase (not timed)
@@ -137,10 +116,10 @@ $env:MVNW_PREFER_PWSH = if ($wrapperShell -eq 'pwsh') { 'true' } else { 'false' 
 # Measure-Command which DISCARDS stdout entirely, so file redirection is the
 # only way to capture their output.
 "-- spring_petclinic clean started" | log
-$mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
+$mavenCleanLog = "$round\clean.log"
 "-- Maven clean output: $mavenCleanLog" | log
-& $wrapper "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
-check($lastexitcode)
+& $wrapper -o "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
+Assert-PetClinicExit 'Offline clean'
 "-- spring_petclinic clean completed" | log
 
 # ============================================================================
@@ -150,7 +129,7 @@ check($lastexitcode)
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
 
-$mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuffix.ToLower()).log"
+$mavenBuildLog = "$round\package.log"
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
@@ -158,7 +137,7 @@ $buildDuration = Measure-Command {
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
-    Exit 1
+    throw " ERROR - Offline package failed: $mavenBuildLog"
 }
 
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
@@ -171,7 +150,7 @@ Write-RunPhaseMarker "phase.run_test.start"
 # ============================================================================
 "-- spring_petclinic test started" | log
 
-$mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
+$mavenTestLog = "$round\test.log"
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
@@ -179,7 +158,7 @@ $testDuration = Measure-Command {
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
-    Exit 1
+    throw " ERROR - Offline test failed: $mavenTestLog"
 }
 Write-RunPhaseMarker "phase.run_test.end"
 Write-RunPhaseMarker "phase.run_results.start"
@@ -191,6 +170,7 @@ $testTime = [math]::Round($testDuration.TotalSeconds, 2)
 # Calculate scenario_runtime and save metrics
 # ============================================================================
 $scenarioRuntime = [math]::Round($buildTime + $testTime, 2)
+Save-PetClinicEvidence $context $round
 
 "" | log
 "========================================" | log
@@ -211,8 +191,12 @@ $metricsContent = @(
     "test_time,$testTime"
     "architecture,$logSuffix"
     "wrapper_shell,$wrapperShell"
+    "java_runtime,$($context.Pin.runtime)"
+    "filesystem,$($context.Filesystem)"
 )
 $metricsContent | Set-Content $resultsFile -Encoding UTF8
+$metricsContent | Set-Content "$round\metrics.csv" -Encoding UTF8
+Copy-Item -LiteralPath $round -Destination $data -Recurse
 "Metrics saved to: $resultsFile" | log
 
 "-- spring_petclinic_run completed ($logSuffix version)" | log
