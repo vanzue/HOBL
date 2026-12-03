@@ -27,6 +27,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
     Params.setDefault(module, 'hibernate_attribution', '0')
+    Params.setDefault(module, 'lookup_control', '0')
 
 
     def setUp(self):
@@ -36,6 +37,28 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        lookup = Params.get(self.module, 'lookup_control')
+        if lookup not in ('0', '1'):
+            raise ValueError('lookup_control must be 0 or 1')
+        self.lookup = lookup == '1'
+        if self.lookup:
+            if (self.loops != '1' or Params.get('global', 'iterations') != '1' or self.training_mode == '1'
+                    or self.collection_enabled == '0' or any(Params.get(self.module,k) != '0' for k in
+                    ('paired_trace','jfr_only','xcode_prepare_only','pmu_smoke','hibernate_probe','hibernate_pmu','hibernate_attribution'))):
+                raise ValueError('lookup_control requires one standalone iteration with collection')
+            source = os.path.join('scenarios','macos',self.module,self.resources)
+            for file in ('lookup_stage.py','petclinic_instruments.py','petclinic_pmu.py','petclinic_full_local.py'):
+                self._upload(os.path.join(source,file),self.dut_exec_path,check_modified=False)
+            common = os.path.join('scenarios', 'common', 'petclinic_trace')
+            inputs = self.dut_exec_path + '/petclinic_lookup_inputs'
+            self._remote_make_dir(inputs)
+            for name in ('Lookup.java', 'lookup.c', 'reference.inc', 'reference.S', 'jars.tsv'):
+                self._upload(os.path.join(common, 'lookup', name), inputs, check_modified=False)
+            self._upload(os.path.join(common, 'paired-jdk.json'), self.dut_exec_path, check_modified=False)
+            self.lookup_cmd = f'"{self.dut_exec_path}/lookup_stage.py"'
+            self._call(['/usr/bin/python3',self.lookup_cmd+' prepare'],fail_on_exception=False,timeout=900)
+            super().setUp()
+            return
         jfr = Params.get(self.module, 'jfr_only')
         self.jfr_only = jfr == '1'
         if jfr not in ('0', '1') or (self.jfr_only and self.paired):
@@ -128,6 +151,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.lookup:
+            self._call(['/usr/bin/python3',self.lookup_cmd+' record'],fail_on_exception=False,timeout=3600)
+            self.lookup_recorded = True
+            return
         if self.pmu_smoke:
             self._call(['/usr/bin/python3', f'"{self.recorder}" pmu-smoke'], fail_on_exception=False, timeout=900)
             return
@@ -151,6 +178,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         logging.info("Performing teardown.")
         # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
         core.app_scenario.Scenario.tearDown(self)
+        if getattr(self,'lookup_recorded',False):
+            from pathlib import Path
+            from scenarios.common.petclinic_trace.lookup.lookup_audit import audit_lookup
+            audit_lookup(Path(self.result_dir)/'lookup','Mac')
 
 
     def kill(self):

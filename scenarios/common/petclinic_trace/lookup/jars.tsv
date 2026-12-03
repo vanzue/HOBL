@@ -1,0 +1,9 @@
+jakarta/persistence/jakarta.persistence-api/3.2.0/jakarta.persistence-api-3.2.0.jar	be8a26b0e75c84c1b7600f759256fbc68d60333d89ec0ce3f784fc3ffa09aa8c
+org/hibernate/orm/hibernate-core/7.1.1.Final/hibernate-core-7.1.1.Final.jar	813080472588eefc34c7b9902cff816fd802b3d6382dda281dd3fb49ff13f87b
+jakarta/transaction/jakarta.transaction-api/2.0.1/jakarta.transaction-api-2.0.1.jar	50c0a7c760c13ae6c042acf182b28f0047413db95b4636fb8879bcffab5ba875
+org/hibernate/models/hibernate-models/1.0.1/hibernate-models-1.0.1.jar	bdb42c4979001742ebc098f3b206dd1057dc93be55c50a31c3f027d3eed06412
+org/jboss/logging/jboss-logging/3.6.1.Final/jboss-logging-3.6.1.Final.jar	5e08a4b092dc85b337f0910a740571d8720cfa565fabd880a8caf94a657ca416
+com/fasterxml/classmate/1.7.0/classmate-1.7.0.jar	cb868f231c5cceb89d795ea00e6e1b7a93b8f4ac1ce1d8be76dde322dff4a046
+net/bytebuddy/byte-buddy/1.17.7/byte-buddy-1.17.7.jar	3575dcb8a98faf943d3c1595c47a16047c4fce8a83ebbb26262f1a2f67546357
+org/antlr/antlr4-runtime/4.13.2/antlr4-runtime-4.13.2.jar	dd3e8a13a2d669bf84fb8d834de35ce4875f27157698d206241ec8488aadcaf7
+jakarta/xml/bind/jakarta.xml.bind-api/4.0.2/jakarta.xml.bind-api-4.0.2.jar	0d6bcfe47763e85047acf7c398336dc84ff85ebcad0a7cb6f3b9d3e981245406

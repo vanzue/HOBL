@@ -27,6 +27,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'hibernate_attribution', '0')
     Params.setDefault(module, 'pmu_mode', '')
     Params.setDefault(module, 'workspace_drive', '')
+    Params.setDefault(module, 'lookup_control', '0')
 
 
     def setUp(self):
@@ -42,6 +43,36 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.validated_pmu = mode == 'validated'
         attrib = Params.get(self.module, 'hibernate_attribution')
         self.attribution = attrib == '1'
+        lookup = Params.get(self.module, 'lookup_control')
+        if lookup not in ('0', '1'):
+            raise ValueError('lookup_control must be 0 or 1')
+        self.lookup = lookup == '1'
+        if self.lookup:
+            drive = Params.get(self.module, 'workspace_drive').upper().rstrip(':')
+            if (self.loops != '1' or Params.get('global', 'iterations') != '1' or drive != 'E'
+                    or self.paired or focus != '0' or pmu != '0' or mode or attrib != '0'
+                    or self.training_mode == '1' or self.collection_enabled == '0'
+                    or 'power_mode' not in self.tools.split() or Params.get('power_mode', 'mode') != 'best performance'
+                    or set(self.tools.split()) - {'auto_recharge','display','audio_volume','run_report','power_mode'}
+                    or Params.getCalculated('trace_providers').strip()):
+                raise ValueError('lookup_control requires one standalone ReFS/best-performance iteration, with exclusive PMCs')
+            source = Path('scenarios', 'windows', self.module, self.resources)
+            common = Path('scenarios', 'common', 'petclinic_trace')
+            inputs = self.dut_exec_path + '\\petclinic_lookup_inputs'
+            self._remote_make_dir(inputs)
+            for name in ('Lookup.java', 'lookup.c', 'reference.inc', 'jars.tsv'):
+                self._upload(str(common / 'lookup' / name), inputs, check_modified=False)
+            for path in (common / 'paired-jdk.json', source / 'paired-jdk.ps1', source / 'lookup-stage.ps1',
+                         source / 'build-lookup.ps1', source / 'capture-pmu.ps1', source / 'PmuCanary.cs',
+                         source / 'lookup-stacks.wprp', Path('providers', 'petclinic_arm64_pmc.wprp')):
+                self._upload(str(path), self.dut_exec_path, check_modified=False)
+            self.lookup_cmd = f'"{self.dut_exec_path}\\lookup-stage.ps1" -workspaceDrive {drive}'
+            self.lookup_canary = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive} -Stage canary'
+            self._call(['pwsh', self.lookup_cmd + ' -Mode Prepare'], fail_on_exception=False, timeout=900)
+            super().setUp()
+            if self.trace_started:
+                raise RuntimeError('Unexpected framework trace in lookup mode')
+            return
         if attrib not in ('0', '1') or (self.attribution and not self.validated_pmu):
             raise ValueError('hibernate_attribution requires pmu_mode=validated')
         if mode not in ('', 'validated') or (self.validated_pmu and (
@@ -129,6 +160,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.lookup:
+            from .pmu_audit import audit
+            try:
+                self._call(['pwsh', self.lookup_canary], timeout=600)
+            finally:
+                self._copy_data_from_remote(self.result_dir)
+            audit(Path(self.result_dir), 'canary')
+            self._call(['pwsh', self.lookup_cmd + ' -Mode Record'], fail_on_exception=False, timeout=3600)
+            self.lookup_recorded = True
+            return
         if self.validated_pmu:
             from .pmu_audit import audit
             result = Path(self.result_dir)
@@ -166,6 +207,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
         logging.info("Performing teardown.")
         # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
         core.app_scenario.Scenario.tearDown(self)
+        if getattr(self, 'lookup_recorded', False):
+            from scenarios.common.petclinic_trace.lookup.lookup_audit import audit_lookup
+            audit_lookup(Path(self.result_dir) / 'lookup', 'Windows')
         if getattr(self, 'pmu_captured', False):
             from .pmu_audit import audit
             try:

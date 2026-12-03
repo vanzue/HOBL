@@ -81,7 +81,7 @@ def playback(path, raw, consume):
 
 
 class Trace:
-    def __init__(self, path, pid, tids):
+    def __init__(self, path, pid, tids, pmc=True):
         self.names, self.status = [], defaultdict(dict)
         self.runs, self.gaps = defaultdict(list), defaultdict(list)
         self.anchors = []
@@ -153,7 +153,7 @@ class Trace:
             self.anchors.append((first, last, count))
         (a, b, n), (c, d, m) = self.anchors
         self.offset = c[0] - a[0]  # 100-ns FILETIME minus raw QPC on this platform
-        if (not self.names or seen != set(tids) or h.frequency != 10_000_000 or n != m
+        if (bool(self.names) != pmc or seen != set(tids) or h.frequency != 10_000_000 or n != m
                 or a[1:] != c[1:] or b[1:] != d[1:] or d[0] - b[0] != self.offset):
             raise ValueError('ETL PMC configuration, thread ownership, or first/last QPC/UTC anchors not verified')
         self.start, self.end = h.start - self.offset, h.end - self.offset

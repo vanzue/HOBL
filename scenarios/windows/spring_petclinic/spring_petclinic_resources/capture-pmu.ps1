@@ -10,7 +10,7 @@ if ($Stage -eq 'canary' -and $Attribution) {
 }
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
 New-Item -ItemType Directory -Path $out | Out-Null
-$wpr = (Get-Command wpr.exe -CommandType Application).Source
+$wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
 $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'petclinic_arm64_pmc.wprp')).FullName
 $instance = "HOBL-PetClinic-$Stage-$([guid]::NewGuid())"
 function Invoke-Wpr([string[]]$Arguments, [string]$Log) {
