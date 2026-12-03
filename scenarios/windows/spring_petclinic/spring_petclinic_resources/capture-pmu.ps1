@@ -1,18 +1,17 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 param(
-    [Parameter(Mandatory)][ValidateSet('canary','canary-control','canary-retry','petclinic')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('canary','petclinic')][string]$Stage,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
     [switch]$Attribution
 )
 $ErrorActionPreference = 'Stop'
-if (($Stage -eq 'canary-control' -and $Attribution) -or ($Stage -eq 'canary-retry' -and !$Attribution)) {
-    throw " ERROR - Canary control must use PMU only; canary retry must include stacks."
+if ($Stage -eq 'canary' -and $Attribution) {
+    throw " ERROR - Attribution is a PetClinic fork option, not a canary profile."
 }
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
 New-Item -ItemType Directory -Path $out | Out-Null
 $wpr = (Get-Command wpr.exe -CommandType Application).Source
-$profileName = if ($Attribution) { 'petclinic_arm64_stacks.wprp' } else { 'petclinic_arm64_pmc.wprp' }
-$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileName)).FullName
+$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'petclinic_arm64_pmc.wprp')).FullName
 $instance = "HOBL-PetClinic-$Stage-$([guid]::NewGuid())"
 function Invoke-Wpr([string[]]$Arguments, [string]$Log) {
     Add-Content -LiteralPath "$out\commands.txt" -Value ("$wpr " + ($Arguments -join ' '))

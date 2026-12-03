@@ -79,8 +79,6 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     self._upload(str(path), self.dut_exec_path, check_modified=False)
                 self.pmu_capture = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive[0]}'
                 if self.attribution:
-                    self._upload(str(Path('providers', 'petclinic_arm64_stacks.wprp')), self.dut_exec_path,
-                                 check_modified=False)
                     self._upload(str(source / 'build-jitmap.ps1'), self.dut_exec_path, check_modified=False)
                     self.paired_args += ' -Attribution'
                 super().setUp()
@@ -132,21 +130,15 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     def runTest(self):
         if self.validated_pmu:
-            from .pmu_audit import calibrate
+            from .pmu_audit import audit
             result = Path(self.result_dir)
             phase = 'canary'
-
-            def capture_canary(stage, stacks):
-                nonlocal phase
-                phase = stage
-                extra = ' -Attribution' if stacks else ''
+            try:
                 try:
-                    self._call(['pwsh', f'{self.pmu_capture} -Stage {stage}{extra}'], timeout=600)
+                    self._call(['pwsh', f'{self.pmu_capture} -Stage canary'], timeout=600)
                 finally:
                     self._copy_data_from_remote(self.result_dir)
-
-            try:
-                self.accepted_canary = calibrate(result, capture_canary, self.attribution)
+                audit(result, 'canary')
                 phase = 'prep'
                 self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Prep'],
                            fail_on_exception=False, timeout=3600)
@@ -156,7 +148,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self.pmu_captured = True
             except Exception as exc:
                 (result / 'pmu-outcome.txt').write_text(f'{phase} failed: {exc}\n'
-                    + ('PetClinic was not started.\n' if phase.startswith('canary') else ''), encoding='utf-8')
+                    + ('PetClinic was not started.\n' if phase == 'canary' else ''), encoding='utf-8')
                 raise
             return
         start_time = datetime.now().astimezone().isoformat()
@@ -177,12 +169,13 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if getattr(self, 'pmu_captured', False):
             from .pmu_audit import audit
             try:
-                audit(Path(self.result_dir), 'petclinic', stacks=self.attribution)
+                audit(Path(self.result_dir), 'petclinic')
             except Exception as exc:
                 (Path(self.result_dir) / 'pmu-outcome.txt').write_text(f'PetClinic: {exc}\n', encoding='utf-8')
                 raise
             (Path(self.result_dir) / 'pmu-outcome.txt').write_text(
-                f'Passed pmu-{self.accepted_canary}; first build met coverage gate.\n', encoding='utf-8')
+                'Passed PMU-only canary; first build met coverage gate. Windows native stacks not collected.\n',
+                encoding='utf-8')
 
 
     def kill(self):

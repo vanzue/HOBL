@@ -1,15 +1,17 @@
 import importlib.util
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 if __package__:
-    from .verify_attribution import CodeMap, add_operation_counts, mac_samples, verify_canary
+    from . import verify_attribution as attribution
 else:
-    from verify_attribution import CodeMap, add_operation_counts, mac_samples, verify_canary
+    import verify_attribution as attribution
 
 
 path = (Path(__file__).resolve().parents[2] / 'scenarios/macos/mac_spring_petclinic/'
@@ -44,6 +46,40 @@ class WindowsPmuTests(unittest.TestCase):
                     tick += 1000
         return t, {'InstructionRetired': 9, 'CycleCount': 7}, blocks
 
+    @unittest.skipUnless(sys.platform == 'win32' and shutil.which('pwsh'), 'requires Windows pwsh')
+    def test_capture_keeps_fork_attribution_without_enabling_wpr_stacks(self):
+        project = path.parents[4]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            shutil.copyfile(project / 'scenarios/windows/spring_petclinic/spring_petclinic_resources/capture-pmu.ps1',
+                            p / 'capture-pmu.ps1')
+            shutil.copyfile(project / 'providers/petclinic_arm64_pmc.wprp', p / 'petclinic_arm64_pmc.wprp')
+            (p / 'PmuCanary.cs').write_text('public class PmuCanary { public static void Run(string p,int a,int b,long t)'
+                                           '{System.IO.File.WriteAllText(p, a + "," + b);} }')
+            (p / 'fake-wpr.ps1').write_text("if ($args[0] -eq '-pmcsessions') { 'No PMC profile sources are being used.' }; exit 0")
+            (p / 'spring_petclinic_full.ps1').write_text("Set-Content -LiteralPath \"$PSScriptRoot\\runner.txt\" -Value ($args -join ' ')")
+            # Private data root, private WPR stand-in, no system executable on the child's PATH.
+            command = r"""
+                $ErrorActionPreference = 'Stop'
+                function Split-Path([switch]$Qualifier, [string]$Path) {
+                    if (!$Qualifier -or $Path -ne $env:FIXTURE) { throw 'Unexpected root' }; $env:FIXTURE
+                }
+                function Get-Command($Name, $CommandType) {
+                    if ($Name -ne 'wpr.exe') { throw 'Unexpected tool' }
+                    @{ Source = "$env:FIXTURE\fake-wpr.ps1" }
+                }
+                & "$env:FIXTURE\capture-pmu.ps1" -Stage canary -workspaceDrive E
+                & "$env:FIXTURE\capture-pmu.ps1" -Stage petclinic -workspaceDrive E -Attribution
+            """
+            subprocess.run([shutil.which('pwsh'), '-NoProfile', '-NonInteractive', '-Command', command],
+                           cwd=p, env=dict(os.environ, PATH=tmp, FIXTURE=tmp), check=True)
+            for stage in ('canary', 'petclinic'):
+                commands = (p/'hobl_data'/('pmu-'+stage)/'commands.txt').read_text()
+                self.assertIn('petclinic_arm64_pmc.wprp!Trace.Verbose', commands)
+            self.assertEqual((p/'hobl_data/pmu-canary/blocks.csv').read_text(), '13,19')
+            self.assertEqual((p/'runner.txt').read_text().split(),
+                             ['-workspaceDrive', 'E', '-Mode', 'Run', '-HibernateProbe', '-ValidatedPmu', '-Attribution'])
+
     def test_native_gate_checks_both_cores_and_empty_corrected_scaling(self):
         t, sources, blocks = self.fixture()
         with tempfile.TemporaryDirectory() as tmp:
@@ -67,26 +103,28 @@ class WindowsPmuTests(unittest.TestCase):
                 windows.canary(t, sources, blocks, out)
             self.assertEqual(windows.read(out / 'canary-intervals.tsv', '\t')[-1]['reason'], 'post-last-good')
 
-    def test_control_and_rearm_are_bounded_and_only_for_stack_profile_cutoffs(self):
-        cut, bad = windows.CanaryCounterCutoff('last-good'), ValueError('bad stack')
-        first = call('canary', True)
-        control, retry = call('canary-control', False), call('canary-retry', True)
-        for stacks, outcomes, captures, winner in (
-                (True, [None], [first], 'canary'),
-                (False, [cut], [call('canary', False)], None),
-                (True, [bad], [first], None),
-                (True, [cut, cut], [first, control], None),
-                (True, [cut, None, cut], [first, control, retry], None),
-                (True, [cut, None, None], [first, control, retry], 'canary-retry')):
-            with self.subTest(captures=captures, winner=winner), patch.object(windows, 'audit', side_effect=outcomes) as audit:
-                root, capture = Path('result'), Mock()
-                if winner:
-                    self.assertEqual(windows.calibrate(root, capture, stacks), winner)
+    def test_counter_only_canary_requires_both_observed_profile_and_valid_counters(self):
+        t, sources, blocks = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / 'pmu-canary'
+            stage.mkdir()
+            windows.canary(t, sources, blocks, stage)
+            (stage / 'commands.txt').write_text(r'wpr -start E:\bin\petclinic_arm64_pmc.wprp!Trace.Verbose -filemode')
+            for samples in (1, 0):
+                (stage / 'clock.txt').write_text(f'sampled_profile_events={samples}\n')
+                if samples:
+                    with self.assertRaisesRegex(ValueError, 'zero recorded SampledProfile'):
+                        attribution.verify_canary(root, counter_only=True)
                 else:
-                    with self.assertRaises(type(outcomes[-1])):
-                        windows.calibrate(root, capture, stacks)
-                self.assertEqual(capture.call_args_list, captures)
-                self.assertEqual(audit.call_args_list, [call(root, c.args[0], stacks=c.args[1]) for c in captures])
+                    attribution.verify_canary(root, counter_only=True)
+            with self.assertRaises(FileNotFoundError):  # Historical stacks are still required unless opted out.
+                attribution.verify_canary(root)
+            t.status[19][7] = t.runs[42][-1].start
+            with self.assertRaises(windows.CanaryCounterCutoff):
+                windows.canary(t, sources, blocks, stage)
+            with self.assertRaisesRegex(ValueError, 'canary did not pass'):
+                attribution.verify_canary(root, counter_only=True)
 
     def test_archived_control_cannot_replace_the_rearmed_stack_capture(self):
         t, sources, blocks = self.fixture()
@@ -97,7 +135,7 @@ class WindowsPmuTests(unittest.TestCase):
             windows.canary(t, sources, blocks, initial)
             stacks = [dict(window=f'cpu-{c}', verified=True) for c in (13, 19)]
             windows.write(initial / 'caller-stacks.tsv', stacks)
-            verify_canary(root)
+            attribution.verify_canary(root)
             t.status[19][9] = t.runs[42][3].start
             with self.assertRaises(windows.CanaryCounterCutoff):
                 windows.canary(t, sources, blocks, initial)
@@ -106,17 +144,19 @@ class WindowsPmuTests(unittest.TestCase):
             windows.canary(t, sources, blocks, control)
             (control / 'clock.txt').write_text('sampled_profile_events=1\n')
             with self.assertRaisesRegex(ValueError, 'Control ETL was not PMU-only'):
-                verify_canary(root)
+                attribution.verify_canary(root)
             (control / 'clock.txt').write_text('sampled_profile_events=0\n')
             with self.assertRaises(FileNotFoundError):
-                verify_canary(root)
+                attribution.verify_canary(root)
             retry.mkdir()
             windows.canary(t, sources, blocks, retry)
             windows.write(retry / 'caller-stacks.tsv', stacks[:1])
             with self.assertRaisesRegex(ValueError, 'missing targeted canary stacks'):
-                verify_canary(root)
+                attribution.verify_canary(root)
             windows.write(retry / 'caller-stacks.tsv', stacks)
-            verify_canary(root)
+            attribution.verify_canary(root)
+            with self.assertRaisesRegex(ValueError, 'historical recovery'):
+                attribution.verify_canary(root, counter_only=True)
 
     def test_boundary_missing_status_and_clock_disagreement_do_not_produce_counts(self):
         t, sources, _ = self.fixture()
@@ -134,19 +174,21 @@ class WindowsPmuTests(unittest.TestCase):
     def test_build_clock_error_is_local_but_first_build_still_gates_job(self):
         t, sources, _ = self.fixture()
         t.offset = 0
-        t.runs[41] = [Run(13, 41, n, n+100, (10, 20), (1010, 520)) for n in (10, 210)]
+        t.runs[41] = []
         calls, clocks = [], []
-        for i, r in enumerate(t.runs[41], 1):
-            calls.append(dict(pid='10', os_tid='41', span_id=str(i), wall_ns=10000, thread_cpu_ns=10000,
-                              start_utc=f'1601-01-01T00:00:00.{r.start:07d}Z',
-                              end_utc=f'1601-01-01T00:00:00.{r.end:07d}Z'))
-            clocks.append(dict(span_id=str(i), os_tid='41', start_ticks=r.start, duration_ticks=100, min_offset=0))
+        for i, n in enumerate((100_000, 200_000), 1):
+            t.runs[41].extend(Run(13, 41, n+a, n+b, (10, 20), (1010, 520))
+                              for a, b in ((100, 200), (10_100, 40_100)))
+            calls.append(dict(pid='10', os_tid='41', span_id=str(i), wall_ns=5_100_000, thread_cpu_ns=3_010_000,
+                              start_utc=f'1601-01-01T00:00:00.{n:07d}Z',
+                              end_utc=f'1601-01-01T00:00:00.{n+51_000:07d}Z'))
+            clocks.append(dict(span_id=str(i), os_tid='41', start_ticks=n, duration_ticks=51_000, min_offset=0))
         for bad in (1, 0):
             with self.subTest(bad_call=bad+1), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)
-                cross_checks = [dict(c, max_offset=int(i == bad)) for i, c in enumerate(clocks)]
+                cross_checks = [dict(c, max_offset=10_001 if i == bad else 0) for i, c in enumerate(clocks)]
                 if bad == 0:
-                    with self.assertRaisesRegex(ValueError, 'clock uncertainty'):
+                    with self.assertRaisesRegex(ValueError, 'clock disagreement'):
                         windows.petclinic(t, sources, calls[::-1], cross_checks, out)
                 else:
                     windows.petclinic(t, sources, calls[::-1], cross_checks, out)
@@ -156,15 +198,15 @@ class WindowsPmuTests(unittest.TestCase):
                                  ('1000', '0.5', 'True'))
                 self.assertEqual((rows[bad]['instructions'], rows[bad]['cpi'], rows[bad]['coverage_pass']),
                                  ('', '', 'False'))
-                self.assertIn('clock uncertainty', rows[bad]['error'])
-                self.assertEqual([r['window'] for r in windows.read(out / 'hibernate-intervals.tsv', '\t')],
-                                 [f'build-{2-bad}'])
+                self.assertIn('clock disagreement', rows[bad]['error'])
+                self.assertEqual([(r['window'], r['reason']) for r in windows.read(out / 'hibernate-intervals.tsv', '\t')],
+                                 [(f'build-{2-bad}', reason) for reason in ('boundary', 'accepted')])
 
     def test_attribution_counts_only_full_subcall_intervals(self):
         ops = [dict(call=1, start_utc='1970-01-01T00:00:00.010Z', wall_ns=10_000_000),
                dict(call=2, start_utc='1970-01-01T00:00:00.025Z', wall_ns=500_000)]
-        add_operation_counts(ops, {1: [(10_500_000, 12_000_000, 900, 600), (13_000_000, 18_000_000, 1200, 400)],
-                                   2: [(25_000_000, 25_200_000, 90, 60)]})
+        attribution.add_operation_counts(ops, {1: [(10_500_000, 12_000_000, 900, 600), (13_000_000, 18_000_000, 1200, 400)],
+                                               2: [(25_000_000, 25_200_000, 90, 60)]})
         self.assertEqual((ops[0]['complete_intervals'], ops[0]['subcall_edges_in_build_ledger'],
                           ops[0]['covered_instructions'], ops[0]['covered_ns']), (1, 1, 1200, 5_000_000))
         self.assertIsNone(ops[1]['cpi'])
@@ -178,6 +220,97 @@ class WindowsPmuTests(unittest.TestCase):
         self.assertEqual((row['accepted'], row['instructions'], row['cycles']), (1, 500, 300))
         with self.assertRaisesRegex(ValueError, 'clock disagreement'):
             windows.measure(t, sources, 41, 100, 200, 'build', alternate=[(112, 212)], margin=10)
+
+    def test_work_budget_conserves_counts_through_nested_loads_and_mixed_slices(self):
+        def stamp(ms):
+            return f'1970-01-01T00:00:00.{ms:03d}Z'
+        w = dict(call=1, start_utc=stamp(0), end_utc=stamp(40))
+        ops = [dict(call=1, start_utc=stamp(a), wall_ns=(b-a)*10**6, operation='X::'+op+'()')
+               for a, b, op in [(5, 14, 'buildProxy'), (9, 11, 'getReflectionOptimizer'), (16, 21, 'getReflectionOptimizer')]]
+        loads = [dict(start_utc=stamp(a), end_utc=stamp(b), loaded_class='C') for a, b in ((3, 12), (6, 9), (18, 28))]
+        slices = [(a*10**6, b*10**6, i, 2*i) for a, b, i in ((6, 7, 10), (13, 15, 20), (17, 20, 30),
+                                                                 (22, 24, 40), (30, 32, 50))]
+        result = list(attribution.work_budget(w, ops, loads, slices))
+        self.assertEqual([r['jfr_wall_ms'] for r in result], [9, 5, 9, 17, None])
+        self.assertEqual([r['residency_ms'] for r in result], [2, 3, 2, 3, None])
+        self.assertEqual([r['residency_min_ms'] for r in result], [0, 1, 0, 0, None])
+        self.assertEqual([r['residency_max_ms'] for r in result], [5, 5, 4, 6, None])
+        self.assertEqual([r['covered_instructions'] for r in result], [10, 30, 40, 50, 20])
+        self.assertEqual(sum(r['covered_cycles'] for r in result), 300)
+        self.assertEqual(sum(r['covered_on_cpu_ms'] for r in result), 10)
+        self.assertTrue(all(r['cpi'] is None for r in attribution.work_budget(w, ops, loads, [])))
+
+    def test_no_stack_mode_cannot_rescue_low_coverage_or_missing_counters(self):
+        w = dict(call=1, context='first', wall_ns=12_000_000, thread_cpu_ns=10_000_000)
+        r = dict(covered_ms='9', scheduled_ms='10', covered_ns='9000000', accepted='1', intervals='1',
+                 boundaries='2', boundary_intervals='2', instructions='900', cycles='500', coverage_pass='True')
+        for side in ('Windows', 'Mac'):
+            self.assertTrue(attribution.build_metrics(side, w, r)['coverage_gate'])
+            for bad in (dict(r, instructions=''), dict(r, covered_ms='8.868', covered_ns='8868000')):
+                with self.assertRaisesRegex(ValueError, 'first-build PMU gate'):
+                    attribution.build_metrics(side, w, bad)
+                self.assertFalse(attribution.build_metrics(side, dict(w, call=2), bad)['coverage_gate'])
+        with self.assertRaisesRegex(ValueError, 'first-build PMU gate'):
+            attribution.build_metrics('Windows', w, dict(r, scheduled_ms='11'))
+
+    def test_paired_counter_only_writes_no_windows_native_samples_but_still_requires_mac_stacks(self):
+        def stamp(ms):
+            return f'1970-01-01T00:00:00.{ms:03d}Z'
+        calls = [dict(call=i, context='context', pid='8', os_tid='9', span_id=str(i), start_utc=stamp(ms),
+                      end_utc=stamp(ms+16), wall_ns='16000000', thread_cpu_ns='10000000')
+                 for i, ms in ((1, 10), (2, 40))]
+        def study(probe):
+            ops = [dict(call=c['call'], operation='T::buildProxy()', entity='Pet', span='3',
+                        start_utc=c['start_utc'], wall_ns=12_000_000) for c in calls]
+            return 8, ['test'], calls, ops
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            args = SimpleNamespace(windows=p/'win', windows_plan=1, mac=p/'mac', mac_plan=2,
+                                   out=p/'out', windows_counter_only=True, image=None)
+            for win, root in ((True, args.windows), (False, args.mac)):
+                probe = root/'round-1/phaseclock'
+                probe.mkdir(parents=True)
+                (probe.parent/'test.log').write_text('[INFO] Running A')
+                (probe/'hibernate-classloads.tsv').write_text('pid\tos_tid\tspan_id\tstart_utc\tend_utc\tloaded_class\n')
+                dst = root/'pmu-petclinic' if win else probe
+                if win:
+                    dst.mkdir()
+                    canary = root/'pmu-canary'
+                    canary.mkdir()
+                    windows.canary(*self.fixture(), canary)
+                    for folder in (canary, dst):
+                        (folder/'commands.txt').write_text(r'wpr -start E:\bin\petclinic_arm64_pmc.wprp!Trace.Verbose -filemode')
+                        (folder/'clock.txt').write_text('frequency=10000000\nfiletime_minus_qpc=116444736000000000\nsampled_profile_events=0\n')
+                else:
+                    (root/'run.toc.xml').write_text('<toc><start-date>'+stamp(0)+'</start-date></toc>')
+                    (probe/'time-profile.xml').write_text('<data><row><sample-time>14000000</sample-time><thread>'
+                        '<tid>77</tid><process><pid>8</pid></process></thread><backtrace><frame addr="0x1abc" '
+                        'name="leaf"/></backtrace></row></data>')
+                counters, ledger = [], []
+                for c in calls:
+                    a = attribution.ns(c['start_utc'])+2_000_000
+                    fields = dict(tid='9', covered_ms=10, scheduled_ms=10, coverage_pass=True, accepted=1,
+                                  boundaries=0) if win else dict(kernel_tid='77', covered_ns=10**7, intervals=1, boundary_intervals=0)
+                    counters.append(dict(c, instructions=1000, cycles=500, **fields))
+                    entry = dict(reason='accepted', window='build-'+c['span_id'], tid='9', start_qpc=a//100,
+                                 end_qpc=(a+10**7)//100) if win else dict(pid='8', kernel_tid='77', span_id=c['span_id'],
+                                                                          start_utc_ns=a, end_utc_ns=a+10**7)
+                    ledger.append(dict(entry, instructions=1000, cycles=500))
+                windows.write(dst/'hibernate-pmu.tsv', counters)
+                windows.write(dst/'hibernate-intervals.tsv', ledger)
+            mapping = SimpleNamespace(lo=0, hi=0, lookup=lambda *args: '')
+            with patch.multiple(attribution, study=study, order_config=Mock(), coverage=lambda p: ['same line'],
+                                CodeMap=Mock(return_value=mapping), workload=Mock(return_value=(
+                                    None, None, ['test'], ('25.0.5.0.2+1-LTS', 'Microsoft', 'aarch64')))):
+                attribution.analyze(args)
+                builds = attribution.rows(args.out/'builds.tsv')
+                self.assertEqual([(r['native_stacks'], r['verified_caller_samples']) for r in builds],
+                                 [('not collected', ''), ('not collected', ''), ('collected', '1'), ('collected', '0')])
+                self.assertEqual([r['platform'] for r in attribution.rows(args.out/'samples.tsv')], ['Mac'])
+                self.assertEqual(len(attribution.rows(args.out/'work-budget.tsv')), 20)
+                (args.mac/'round-1/phaseclock/time-profile.xml').write_text('<data/>')
+                with self.assertRaisesRegex(ValueError, 'Mac: no verified caller stacks'):
+                    attribution.analyze(args)
 
     def test_code_map_rejects_reuse_unloads_other_pid_and_truncation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,16 +327,16 @@ class WindowsPmuTests(unittest.TestCase):
                        '6\t8\tload\t5000\t8\t2\tN\n25\t8\tunload\t4000\t0\t1\t\n')
             end = '80\t8\tend\t0\t0\t0\t\n'
             src.write_text(content+end)
-            m = CodeMap(p, 8, calls)
+            m = attribution.CodeMap(p, 8, calls)
             self.assertEqual(m.lookup(0x4004, 20, 1), 'load:M')
             self.assertEqual(m.lookup(0x4004, 25, 1), 'outside confirmed lifetime')
             self.assertFalse(m.lookup(0x400c, 20, 0))
             src.write_text(content + '50\t8\tload\t4000\t12\t3\tX\n' + end)
-            self.assertEqual(CodeMap(p, 8, calls).lookup(0x4004, 20, 0), 'reused/overlap')
+            self.assertEqual(attribution.CodeMap(p, 8, calls).lookup(0x4004, 20, 0), 'reused/overlap')
             for bad in (content, content+end.replace('\t8\t', '\t7\t')):
                 src.write_text(bad)
                 with self.assertRaises(ValueError):
-                    CodeMap(p, 8, calls)
+                    attribution.CodeMap(p, 8, calls)
 
 
 class InstrumentsTests(unittest.TestCase):
@@ -238,7 +371,7 @@ class InstrumentsTests(unittest.TestCase):
                 '<backtrace ref="3"/></row></data>')
             w = dict(call=1, pid='9', kernel_tid='7', start_utc='1970-01-01T00:00:00Z',
                      end_utc='1970-01-01T00:00:00.006Z')
-            self.assertEqual(list(mac_samples(p/'profile', p/'toc', [w])), [(1, 3_000_000, [(0x1abc, 'leaf')])])
+            self.assertEqual(list(attribution.mac_samples(p/'profile', p/'toc', [w])), [(1, 3_000_000, [(0x1abc, 'leaf')])])
 
     def test_pmu_recorder_targets_announced_fork_and_releases_only_when_ready(self):
         with tempfile.TemporaryDirectory() as tmp:

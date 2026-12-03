@@ -1,6 +1,5 @@
 """Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|canary-control|canary-retry|petclinic."""
 import csv
-import logging
 import re
 import sys
 import zlib
@@ -171,7 +170,7 @@ def canary(trace, sources, blocks, folder):
         raise ValueError(message + '; see canary-summary.tsv')
 
 
-def petclinic(trace, sources, windows, clocks, folder, margin=0):
+def petclinic(trace, sources, windows, clocks, folder):
     rows, ledger = [], []
     if len(windows) != 2:
         raise ValueError('Expected two separate JFR build windows')
@@ -195,7 +194,7 @@ def petclinic(trace, sources, windows, clocks, folder, margin=0):
             alts = [(int(c['start_ticks']) + int(c[key]), int(c['start_ticks']) + int(c[key]) + hi-lo)
                     for key in ('min_offset', 'max_offset')]
             metrics, entries = measure(trace, sources, int(w['os_tid']), lo, hi, row['window'], alternate=alts,
-                                       margin=margin)
+                                       margin=trace.frequency // 1000)
         except ValueError as exc:
             row['error'] = str(exc)
         else:
@@ -240,8 +239,8 @@ def audit(result, stage, stacks=False):
     (folder / 'clock.txt').write_text(f'frequency={trace.frequency}\nfiletime_minus_qpc={trace.offset}\n'
                                       f'raw_and_UTC_switch_anchors={trace.anchors}\n'
                                       f'sampled_profile_events={trace.sampled_profiles}\n', encoding='utf-8')
-    if stage == 'canary-control' and trace.sampled_profiles:
-        raise ValueError(f'PMU-only control ETL contains {trace.sampled_profiles} SampledProfile events')
+    if not stacks and trace.sampled_profiles:
+        raise ValueError(f'{stage}: PMU-only ETL contains {trace.sampled_profiles} SampledProfile events')
     cutoff = None
     if stage in CANARIES:
         try:
@@ -249,10 +248,9 @@ def audit(result, stage, stacks=False):
         except CanaryCounterCutoff as exc:
             if not stacks:
                 raise
-            cutoff = exc  # Check the independent stack gate before classifying a recoverable failure.
+            cutoff = exc  # Preserve stack evidence when replaying a historical mixed-profile canary.
     else:
-        petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder,
-                  margin=trace.frequency // 1000 if stacks else 0)
+        petclinic(trace, sources, windows, read(table.with_name('hibernate-qpc.tsv'), '\t'), folder)
     if stacks:
         if __package__:
             from .pmu_stacks import collect
@@ -279,25 +277,7 @@ def audit(result, stage, stacks=False):
         raise cutoff
 
 
-def calibrate(result, capture, stacks):
-    def attempt(stage, with_stacks):
-        capture(stage, with_stacks)
-        audit(result, stage, stacks=with_stacks)
-
-    try:
-        attempt('canary', stacks)
-    except CanaryCounterCutoff as exc:
-        if not stacks:
-            raise
-        logging.warning('%s. Keeping rejected trace; checking a fresh PMU-only control before rearming stacks.', exc)
-    else:
-        return 'canary'
-    attempt('canary-control', False)
-    attempt('canary-retry', True)
-    return 'canary-retry'
-
-
 if __name__ == '__main__':
     if len(sys.argv) < 3 or sys.argv[2] not in (*CANARIES, 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
-        sys.exit(__doc__ + ' Add --stacks only for hibernate_attribution=1.')
+        sys.exit(__doc__ + ' Add --stacks only to replay historical counters + native stacks ETLs.')
     audit(Path(sys.argv[1]), sys.argv[2], stacks='--stacks' in sys.argv[3:])

@@ -16,9 +16,12 @@ else:
     from arm64_symbols import HotSpotSymbols
 
 
-def rows(path):
+def rows(path, expected_header=None):
     with path.open(encoding='utf-8-sig', newline='') as stream:
-        return list(csv.DictReader(stream, delimiter='\t'))
+        reader = csv.DictReader(stream, delimiter='\t')
+        if expected_header is not None:
+            require(reader.fieldnames == expected_header.split(), f'{path}: missing or invalid header')
+        return list(reader)
 
 
 def ns(s):
@@ -61,7 +64,8 @@ def study(probe):
     for i, w in enumerate(calls, 1):
         key = w['os_tid'], w['span_id']
         s = by_id[key]
-        require(s['operation'].startswith('org.hibernate.boot.internal.SessionFactoryBuilderImpl::build()')
+        require(ns(w['end_utc'])-ns(w['start_utc']) == int(w['wall_ns'])
+                and s['operation'].startswith('org.hibernate.boot.internal.SessionFactoryBuilderImpl::build()')
                 and (s['pid'], s['start_utc'], s['wall_ns'], s['thread_cpu_ns'], s['failed']) ==
                     (w['pid'], w['start_utc'], w['wall_ns'], w['thread_cpu_ns'], 'false'), 'Wrong build identity')
         ctx, = [p for p in ancestors(s) if 'DefaultCacheAwareContextLoaderDelegate::loadContextInternal(' in p['operation']]
@@ -223,15 +227,107 @@ def add_operation_counts(ops, intervals):
                   effective_GHz=c/covered if covered else None)
 
 
-def verify_canary(root):
+def covered_residency(segments, slices, pad):
+    """Intersect the caller timeline with the union of (optionally expanded/eroded) on-core slices."""
+    totals, j, previous_end = Counter(), 0, None
+    for start, end, _, _ in slices:
+        a, b = start-pad, end+pad
+        if previous_end is not None:
+            a = max(a, previous_end)
+        if a >= b:
+            continue
+        previous_end = b
+        while j < len(segments):
+            x, y, label = segments[j]
+            if x >= b:
+                break
+            totals[label] += max(0, min(b, y)-max(a, x))
+            if y > b:
+                break
+            j += 1
+    return totals
+
+
+def work_budget(w, ops, loads, slices):
+    """Partition one caller's JFR wall timeline; assign each accepted PMU slice whole, or leave it mixed."""
+    lo, hi = ns(w['start_utc']), ns(w['end_utc'])
+    priority = ('proxy', 'reflection_optimizer', 'other_recorded_class_load')
+    edges = defaultdict(Counter)
+    def mark(a, b, label):
+        a, b = max(a, lo), min(b, hi)
+        if a < b:
+            edges[a][label] += 1
+            edges[b][label] -= 1
+    for op in ops:
+        if op['call'] == w['call']:
+            a = ns(op['start_utc'])
+            mark(a, a+int(op['wall_ns']), 'proxy' if '::buildProxy(' in op['operation'] else 'reflection_optimizer')
+    for load in loads:
+        a, b = ns(load['start_utc']), ns(load['end_utc'])
+        require(a <= b and a < hi and b >= lo and load['loaded_class'], 'Invalid caller class-load interval')
+        mark(a, b, 'other_recorded_class_load')
+
+    active, segments = Counter(), []
+    bounds = sorted({lo, hi, *edges})
+    for a, b in zip(bounds, bounds[1:]):
+        active.update(edges[a])
+        label = next((k for k in priority if active[k]), 'remaining_execution')
+        if segments and segments[-1][2] == label:
+            segments[-1] = segments[-1][0], b, label
+        else:
+            segments.append((a, b, label))
+    wall = Counter()
+    for a, b, label in segments:
+        wall[label] += b-a
+    guard = 1_000_000
+    nominal, lower, upper = (covered_residency(segments, slices, pad) for pad in (0, -guard, guard))
+    measured = sum(b-a for a, b, _, _ in slices)
+    assigned = defaultdict(list)
+    j = 0
+    for a, b, ins, cyc in slices:
+        while segments[j][1] <= a:
+            j += 1
+        x, y, label = segments[j]
+        if a < x+guard or b > y-guard:
+            label = 'mixed_or_edge'
+        assigned[label].append((b-a, ins, cyc))
+    for label in (*priority, 'remaining_execution', 'mixed_or_edge'):
+        full = assigned[label]
+        covered, i, c = (sum(r[k] for r in full) for k in range(3))
+        timed = label != 'mixed_or_edge' and bool(slices)
+        yield dict(call=w['call'], bucket=label, jfr_wall_ms=wall[label]/1e6 if label != 'mixed_or_edge' else None,
+                   residency_ms=nominal[label]/1e6 if timed else None, residency_min_ms=lower[label]/1e6 if timed else None,
+                   residency_max_ms=min(measured, upper[label])/1e6 if timed else None,
+                   complete_intervals=len(full), covered_on_cpu_ms=covered/1e6, covered_instructions=i if full else None,
+                   covered_cycles=c if full else None, instructions_per_covered_ms=i*1e6/covered if covered else None,
+                   cycles_per_covered_ms=c*1e6/covered if covered else None, cpi=c/i if i else None,
+                   effective_GHz=c/covered if covered else None)
+
+
+def verify_pmu_only(folder):
+    commands = (folder / 'commands.txt').read_text(encoding='utf-8-sig').splitlines()
+    starts = [s for s in commands if ' -start ' in s]
+    require(len(starts) == 1 and r'\petclinic_arm64_pmc.wprp!Trace.Verbose ' in starts[0]
+            and 'sampled_profile_events=0' in (folder / 'clock.txt').read_text().splitlines(),
+            f'{folder.name}: expected the PMU-only WPR profile and zero recorded SampledProfile events')
+
+
+def verify_canary(root, counter_only=False):
     folder = root / 'pmu-canary'
     control, retry = root / 'pmu-canary-control', root / 'pmu-canary-retry'
 
     def passed(path):
         groups = rows(path / 'canary-summary.tsv')
-        require(len(groups) == 18, f'{path.name}: incomplete canary')
+        require(len(groups) == 18 and {(r['phase'], int(r['cpu']), int(r['repetitions'])) for r in groups}
+                == {(p, c, n) for p in ('early', 'rewake', 'late') for c in (13, 19) for n in (0, 32, 64)},
+                f'{path.name}: incomplete canary')
         return all(r['group_pass'] == 'True' for r in groups)
 
+    if counter_only:
+        require(not control.exists() and not retry.exists(), 'A historical recovery is not a counter-only job')
+        verify_pmu_only(folder)
+        require(passed(folder), 'PMU-only canary did not pass')
+        return
     if control.exists() or retry.exists():
         require(not passed(folder) and passed(control), 'Recovery requires a rejected initial canary and a passing control')
         require('sampled_profile_events=0' in (control / 'clock.txt').read_text().splitlines(),
@@ -242,12 +338,37 @@ def verify_canary(root):
             == {'cpu-13', 'cpu-19'}, f'{folder.name}: missing targeted canary stacks')
 
 
+def build_metrics(side, w, r):
+    windows = side == 'Windows'
+    ms = float(r['covered_ms'] or 0) if windows else int(r['covered_ns'])/1e6
+    cpu = int(w['thread_cpu_ns'])/1e6
+    i = int(r['instructions']) if ms and r['instructions'] else None
+    c = int(r['cycles']) if ms and r['cycles'] else None
+    scheduled = float(r['scheduled_ms']) if windows and r['scheduled_ms'] else None
+    pct = 100*ms/cpu if cpu > 0 else None
+    sched_pct = 100*ms/scheduled if scheduled else None
+    usable = bool(i and i > 0 and c and c > 0 and (pct or 0) >= 90 and
+                  (not windows or (r['coverage_pass'] == 'True' and (sched_pct or 0) >= 90)))
+    if not usable and w['call'] == 1:
+        detail = f', scheduled={scheduled} ms' if windows else ''
+        require(pct is not None, f'{side}: missing first-build JFR CPU time')
+        raise ValueError(f'{side}: first-build PMU gate failed: covered={ms:g} ms, JFR={cpu:g} ms '
+                         f'({pct:.2f}%){detail}; need positive counts and >=90% coverage')
+    return dict(platform=side, call=w['call'], context=w['context'], wall_ms=int(w['wall_ns'])/1e6,
+                jfr_cpu_ms=cpu, scheduled_ms=scheduled, covered_ms=ms if c is not None else None,
+                pct_jfr=pct if c is not None else None, pct_scheduled=sched_pct,
+                accepted=r['accepted' if windows else 'intervals'], boundaries=r['boundaries' if windows else 'boundary_intervals'],
+                coverage_gate=usable, covered_instructions=i, covered_cycles=c, cpi=c/i if i and c else None,
+                instructions_per_covered_ms=i/ms if i else None, cycles_per_covered_ms=c/ms if c else None,
+                effective_GHz=c/ms/1e6 if c else None)
+
+
 def analyze(args):
     win = workload(args.windows, args.windows_plan, True)
     mac = workload(args.mac, args.mac_plan, False)
     require(win[2:] == mac[2:] and win[3] == ('25.0.5.0.2+1-LTS', 'Microsoft', 'aarch64'),
             'Different inventory, skips or fork JDK')
-    pair, metrics, observations, operations = [], [], [], []
+    pair, metrics, observations, operations, budget = [], [], [], [], []
     for windows, root in ((True, args.windows), (False, args.mac)):
         side = 'Windows' if windows else 'Mac'
         probe = one(root, 'round-*/phaseclock*')
@@ -255,37 +376,30 @@ def analyze(args):
         order_config(probe)
         suite_order = re.findall(r'(?m)\[INFO\] Running ([\w.$]+)', (probe.parent / 'test.log').read_text(encoding='utf-8-sig', errors='replace'))
         require(suite_order, 'Missing actual Surefire suite order')
-        pair.append((order, suite_order, [w['context'] for w in calls], coverage(probe)))
+        op_order = [(o['call'], o['operation'], o['entity']) for o in sorted(ops, key=lambda s: (ns(s['start_utc']), int(s['span'])))]
+        pair.append((order, suite_order, [w['context'] for w in calls], coverage(probe), op_order))
         mapping = CodeMap(probe, pid, calls)
         pmu = root / 'pmu-petclinic' if windows else probe
         counters = sorted(rows(pmu / 'hibernate-pmu.tsv'), key=lambda w: ns(w['start_utc']))
         require(len(counters) == 2, 'Missing second PMU row')
+        builds = []
         for w, r in zip(calls, counters):
             require(all(w[k] == r[k] for k in ('pid', 'span_id', 'start_utc', 'end_utc')) and
                     (w['os_tid'] == r['tid' if windows else 'os_tid']), 'PMU row not for this build/caller')
             r['call'] = w['call']
-            ms = float(r['covered_ms'] or 0) if windows else int(r['covered_ns'])/1e6
-            cpu = int(w['thread_cpu_ns'])
-            i = int(r['instructions']) if ms and r['instructions'] else None
-            c = int(r['cycles']) if ms and r['cycles'] else None
-            usable = (r['coverage_pass'] == 'True' if windows else
-                      bool(cpu > 0 and i and c and ms >= 0.9*cpu/1e6))
-            require(usable or w['call'] != 1, f'{side}: inadequate first-build counter coverage')
-            metrics.append(dict(platform=side, call=w['call'], context=w['context'], wall_ms=int(w['wall_ns'])/1e6,
-                jfr_cpu_ms=cpu/1e6, covered_ms=ms if c is not None else None,
-                pct_jfr=ms*1e8/cpu if c is not None and cpu else None, accepted=r['accepted' if windows else 'intervals'],
-                boundaries=r['boundaries' if windows else 'boundary_intervals'], coverage_gate=usable,
-                covered_instructions=i, covered_cycles=c, cpi=c/i if i and c else None,
-                instructions_per_covered_ms=i/ms if i else None, cycles_per_covered_ms=c/ms if c else None,
-                effective_GHz=c/ms/1e6 if c else None))
+            builds.append(build_metrics(side, w, r))
         symbols = None
         intervals = defaultdict(list)
+        need_stacks = not windows or not args.windows_counter_only
         if windows:
-            verify_canary(root)
-            module, = rows(pmu / 'jvm-image.tsv')
-            require(int(module['pid']) == pid, 'Wrong JVM image owner')
-            if args.image:
-                symbols = HotSpotSymbols(module, args.image, args.pdb, args.pdbutil)
+            verify_canary(root, args.windows_counter_only)
+            if need_stacks:
+                module, = rows(pmu / 'jvm-image.tsv')
+                require(int(module['pid']) == pid, 'Wrong JVM image owner')
+                if args.image:
+                    symbols = HotSpotSymbols(module, args.image, args.pdb, args.pdbutil)
+            else:
+                verify_pmu_only(pmu)
             clock = dict(s.split('=', 1) for s in (pmu / 'clock.txt').read_text().splitlines())
             require(clock['frequency'] == '10000000', 'Unknown QPC scale')
             offset = int(clock['filetime_minus_qpc'])*100 - 11644473600*10**9
@@ -293,10 +407,10 @@ def analyze(args):
             for r in rows(pmu / 'hibernate-intervals.tsv'):
                 if r['reason'] == 'accepted':
                     n = int(r['window'].removeprefix('build-'))
-                    require(r['tid'] == calls[n-1]['os_tid'], 'Wrong interval TID')
+                    require(n in (1, 2) and r['tid'] == calls[n-1]['os_tid'], 'Wrong interval call/TID')
                     intervals[n].append((int(r['start_qpc'])*100+offset, int(r['end_qpc'])*100+offset,
                                          int(r['instructions']), int(r['cycles'])))
-            raw = rows(pmu / 'caller-stacks.tsv')
+            raw = rows(pmu / 'caller-stacks.tsv') if need_stacks else []
             samples = []
             for r in raw:
                 n = int(r['window'].removeprefix('build-'))
@@ -312,13 +426,23 @@ def analyze(args):
                       (r['pid'], r['kernel_tid'], r['span_id'])]
                 intervals[w['call']].append(tuple(int(r[k]) for k in ('start_utc_ns', 'end_utc_ns', 'instructions', 'cycles')))
             samples = mac_samples(probe / 'time-profile.xml', one(root, '*.toc.xml'), counters)
+        loads = defaultdict(list)
+        if args.windows_counter_only:
+            for r in rows(probe / 'hibernate-classloads.tsv', 'pid os_tid span_id start_utc end_utc loaded_class'):
+                w, = [w for w in calls if all(w[k] == r[k] for k in ('pid', 'os_tid', 'span_id'))]
+                loads[w['call']].append(r)
         for w in counters:
             slices = sorted(intervals[w['call']])
-            require(all(b > a and ns(w['start_utc']) <= a and b <= ns(w['end_utc']) for a, b, _, _ in slices)
+            start, end = ns(w['start_utc']), ns(w['end_utc'])
+            require(all(b > a and start+1_000_000 <= a and b <= end-1_000_000 and (i > 0 if windows else i >= 0) and c > 0
+                        for a, b, i, c in slices)
                     and all(x[1] <= y[0] for x, y in zip(slices, slices[1:])), 'Overlapping/out-of-window PMU slices')
-            require((len(slices), sum(s[2] for s in slices), sum(s[3] for s in slices)) ==
+            covered_ns = round(float(w['covered_ms'] or 0)*1e6) if windows else int(w['covered_ns'])
+            require((len(slices), sum(s[2] for s in slices), sum(s[3] for s in slices), sum(b-a for a, b, _, _ in slices)) ==
                     (int(w['accepted' if windows else 'intervals'] or 0), int(w['instructions'] or 0),
-                     int(w['cycles'] or 0)), 'PMU ledger does not reproduce build totals')
+                     int(w['cycles'] or 0), covered_ns), 'PMU ledger does not reproduce build totals')
+            if args.windows_counter_only:
+                budget.extend(dict(platform=side, **r) for r in work_budget(w, ops, loads[w['call']], slices))
         add_operation_counts(ops, intervals)
         operations.extend(dict(platform=side, **o) for o in ops)
         counts, mapped = Counter(), Counter()
@@ -340,14 +464,24 @@ def analyze(args):
             observations.append(dict(platform=side, call=call, utc_ns=t, reported_stack=bool(frames),
                                      pcs_leaf_first=' '.join(hex(pc) if pc else '?' for pc, _ in frames),
                                      symbols_leaf_first=' | '.join(labels)))
-        require(counts[1] > 0, f'{side}: no verified caller stacks inside first build')
-        print(f'{side} first build: {counts[1]} caller stacks, {mapped[1]} with a mapped nmethod. '
-              'No mapped frames means the JIT-path question is unresolved.')
+        if need_stacks:
+            require(counts[1] > 0, f'{side}: no verified caller stacks inside first build')
+            print(f'{side} first build: {counts[1]} caller stacks, {mapped[1]} with a mapped nmethod. '
+                  'No mapped frames means the JIT-path question is unresolved.')
+        else:
+            print('Windows native caller stacks unavailable (not collected); JFR work evidence is retained.')
+        for build in builds:
+            build.update(native_stacks='collected' if need_stacks else 'not collected',
+                         verified_caller_samples=counts[build['call']] if need_stacks else None)
+        metrics.extend(builds)
     args.out.mkdir(parents=True, exist_ok=False)
     save(args.out / 'builds.tsv', metrics)
     save(args.out / 'operations.tsv', operations)
     save(args.out / 'samples.tsv', observations)
-    checks = ('executed test order', 'Surefire suite order', 'build contexts', 'application coverage')
+    if budget:
+        save(args.out / 'work-budget.tsv', budget)
+    checks = ('executed test order', 'Surefire suite order', 'build contexts', 'application coverage',
+              'per-build proxy/optimizer operations, entities or order')
     differences = [label for i, label in enumerate(checks) if pair[0][i] != pair[1][i]]
     require(not differences, f'Individual observations retained; no paired inference: {", ".join(differences)} differ')
     print(f'{args.out}: matched test order and contexts; counts are for complete covered intervals only.')
@@ -359,9 +493,13 @@ if __name__ == '__main__':
         parser.add_argument('--'+platform, type=Path, required=True)
         parser.add_argument('--'+platform+'-plan', type=int, required=True)
     parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--windows-counter-only', action='store_true',
+                        help='Require pure PMU Windows ETLs and matched JFR work evidence instead of Windows native stacks')
     for name in ('image', 'pdb', 'pdbutil'):
         parser.add_argument('--'+name, type=Path)
     args = parser.parse_args()
     if len({bool(args.image), bool(args.pdb), bool(args.pdbutil)}) != 1:
         parser.error('Supply --image, --pdb and --pdbutil together for exact Windows native symbols')
+    if args.windows_counter_only and args.image:
+        parser.error('No Windows native sample PCs to symbolize in counter-only mode')
     analyze(args)

@@ -62,9 +62,10 @@ class ReadPhases {
         for (String name : required) if (seen.stream().noneMatch(n -> n.endsWith("." + name)))
             throw new IllegalStateException("Missing measured method: " + name);
         if (args.length >= 3 && Set.of("--hibernate", "--windows-pmu").contains(args[2])) {
-            exportHibernate(source, pid);
+            boolean attribution = args.length == 4 && args[3].equals("--attribution");
+            exportHibernate(source, pid, attribution);
             if (args[2].equals("--windows-pmu")) exportWindowsClock(source, pid);
-            if (args.length == 4 && args[3].equals("--attribution")) exportMapClock(source, pid);
+            if (attribution) exportMapClock(source, pid);
         }
     }
 
@@ -151,7 +152,7 @@ class ReadPhases {
 
     record Window(long id, long tid, java.time.Instant start, java.time.Instant end, long cpu) {}
 
-    static void exportHibernate(Path source, long pid) throws Exception {
+    static void exportHibernate(Path source, long pid, boolean attribution) throws Exception {
         var windows = new ArrayList<Window>();
         try (var f = new RecordingFile(source)) {
             while (f.hasMoreEvents()) {
@@ -168,6 +169,7 @@ class ReadPhases {
         windows.sort(Comparator.comparing(Window::start));
         try (var out = Files.newBufferedWriter(source.resolveSibling("hibernate-windows.tsv"));
              var samples = Files.newBufferedWriter(source.resolveSibling("hibernate-samples.tsv"));
+             var loads = attribution ? Files.newBufferedWriter(source.resolveSibling("hibernate-classloads.tsv")) : null;
              var jit = Files.newBufferedWriter(source.resolveSibling("fork-jit.tsv"));
              var f = new RecordingFile(source)) {
             out.write("pid\tos_tid\tspan_id\tstart_utc\tend_utc\twall_ns\tthread_cpu_ns\n");
@@ -175,6 +177,8 @@ class ReadPhases {
                 out.write(String.join("\t", ""+pid, ""+w.tid, ""+w.id, ""+w.start, ""+w.end,
                     ""+java.time.Duration.between(w.start,w.end).toNanos(), ""+w.cpu) + "\n");
             samples.write("os_tid\tspan_id\tutc\tevent\tstack_leaf_first\n");
+            if (loads != null) loads.write("pid\tos_tid\tspan_id\tstart_utc\tend_utc\tloaded_class\n");
+            boolean sawClassLoad = false;
             jit.write("start_utc\tend_utc\tevent\tcompile_id\tmethod\tlevel\tosr\tsucceeded\treason\n");
             while (f.hasMoreEvents()) {
                 var e = f.readEvent();
@@ -186,6 +190,14 @@ class ReadPhases {
                         methodName(m), compile ? ""+e.getShort("compileLevel") : "",
                         compile ? ""+e.getBoolean("isOsr") : "", compile ? ""+e.getBoolean("succeded") : "",
                         compile ? "" : e.getString("reason")) + "\n");
+                } else if (loads != null && type.equals("jdk.ClassLoad") && e.getThread() != null) {
+                    sawClassLoad = true;
+                    for (var w : windows) {
+                        if (e.getThread().getOSThreadId() != w.tid || !e.getStartTime().isBefore(w.end)
+                            || (e.getStartTime().isBefore(w.start) && !e.getEndTime().isAfter(w.start))) continue;
+                        loads.write(pid+"\t"+w.tid+"\t"+w.id+"\t"+e.getStartTime()+"\t"+e.getEndTime()+"\t"+
+                            e.getClass("loadedClass").getName()+"\n");
+                    }
                 } else if (type.equals("jdk.ExecutionSample") || type.equals("jdk.NativeMethodSample")) {
                     var thread = e.getThread("sampledThread");
                     if (thread == null) continue;
@@ -199,6 +211,7 @@ class ReadPhases {
                     }
                 }
             }
+            if (loads != null && !sawClassLoad) throw new IllegalStateException("Missing fork class-load evidence");
         }
     }
 

@@ -228,25 +228,16 @@ each `buildProxy` and `getReflectionOptimizer` call (including the `Map`
 overload); there is no timer on each generated class. Never add nested times.
 
 On Windows the CRC canary and subsequent PetClinic run each use one exclusive
-WPR session. Timer-driven `SampledProfile` stacks and loader events are added
-to the existing **two CSwitch counters**, not a third PMU interrupt source.
-The host requires loss-free raw playback, unchanged validity/scaling gates
-and verified stacks on both canary workers before it starts Maven. If the
-only failure is ETW marking counter slices `post-last-good`, the job keeps
-`pmu-canary`, starts a fresh **PMU-only control** (`pmu-canary-control`), and
-only if that passes, rearms the **original counters + stacks** profile once
-(`pmu-canary-retry`). The control ETL must have no `SampledProfile` events.
-Each attempt runs all 18 blocks on the same cores. A
-failed control or retry stops before Maven; a control alone never qualifies
-the job. No attempts are pooled. Other failures and non-attribution jobs
-do not retry. The PetClinic ETL still has its own first-build coverage gate.
-
-For a build sample, match the interrupted TID and the stack record's embedded QPC/PID/TID;
-check the sampled IP against the leaf and the core against the scheduler.
-Unmatched samples remain visible. `jvm-image.tsv` is the actual fork's
-image base, size, checksum, timestamp and RSDS GUID/age. On Mac retain the
-attached Instruments `.trace.zip`, export its `time-profile` backtraces,
-and filter by fork PID, Darwin kernel TID and build window.
+**counter-only** WPR session (`petclinic_arm64_pmc.wprp`). `hibernate_attribution`
+still enables fork/JFR work attribution, **not** WPR stacks. Both ETLs must
+contain zero `SampledProfile` events. A rejected 18-block canary stops before
+Maven; there is no control/retry or fallback. A passing canary is not evidence
+for the real build. Its separate ETL still needs loss-free playback, matching
+fork PID/TID and clocks, increasing same-core snapshots before both last-good
+cutoffs, and at least 90% of both scheduled and JFR caller CPU time. The 1 ms
+guard excludes uncertain build edges even without stacks. On Mac the attached
+Instruments profile and its caller stacks are unchanged; the paired analysis
+also requires at least 90% of first-build JFR CPU time there.
 
 The fork's `jit-map.tsv` contains JVMTI executable ranges, method IDs,
 loads/unloads, stubs and a clean-end marker. `jit-clock.tsv` brackets native
@@ -255,24 +246,42 @@ UTC join includes the Instruments origin's 1 ms uncertainty. Map only
 unambiguous live ranges: do not infer an inline frame, interpreted bytecode,
 compiler tier, or the execution of a compilation from its completion event.
 
-On a 64-bit Windows analysis host, with fresh output paths:
+On a 64-bit Windows analysis host, replay on **copies** of the result directories
+(the audit rewrites derived TSVs); give the verifier a new output directory:
 
 ```powershell
-python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary --stacks
-# Only for a recovery path: the initial replay above is expected to reject.
-python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary-control
-python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary-retry --stacks
-python scenarios\windows\spring_petclinic\pmu_audit.py $winDir petclinic --stacks
-python utilities\petclinic\verify_attribution.py --windows $winDir --windows-plan $winId --mac $macDir --mac-plan $macId --out $newOut --image $jvmDll --pdb $jvmPdb --pdbutil $llvmPdbutil
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir canary
+python scenarios\windows\spring_petclinic\pmu_audit.py $winDir petclinic
+python utilities\petclinic\verify_attribution.py --windows $winDir --windows-plan $winId --mac $macDir --mac-plan $macId --out $newOut --windows-counter-only
 ```
 
-Obtain the PE/PDB for the **recorded** image. The last three arguments are a
-set; without them no Windows native function is inferred. Even with them,
-unmatched or aliased functions remain unknown. `builds.tsv` compares the two
-calls separately. `operations.tsv` gives per-entity calls and only the
-complete, same-core PMU slices inside each subcall (1 ms edge guard on both
-platforms); short calls may have *no* such slice. `samples.tsv` contains
-observations, not time or cycles. First align work, then compare instructions
+`builds.tsv` compares the calls separately and marks Windows native stacks **not
+collected**, not zero samples. `operations.tsv` gives per-entity calls and only
+complete, same-core slices inside each subcall. `work-budget.tsv` partitions
+each caller window: proxy generation, reflection optimizer, other recorded
+`jdk.ClassLoad`, then remaining execution (in that precedence order for nesting).
+`hibernate-classloads.tsv` is exported from the existing fork JFR **after**
+measurement; it adds no in-window probe. JFR wall time is not thread CPU.
+`residency_ms` intersects each category with time actually on-core in the
+accepted slices, including time inside mixed slices. Its conservative min/max
+use the union of slices shrunk/expanded by the 1 ms clock uncertainty; the
+ranges are not additive or extrapolated to uncovered time.
+`covered_on_cpu_ms`, instructions and cycles charge each accepted build
+slice exactly once. Slices spanning categories or within 1 ms of an uncertain
+edge go whole to `mixed_or_edge`; there is no time proration. A short operation
+may have no attributable counters. `samples.tsv` contains Mac native
+observations only; both forks still have `hibernate-samples.tsv` (JFR caller
+samples) and `fork-jit.tsv` (not caller CPU time).
+
+For **historical** combined-profile archives only, add `--stacks` to the Windows
+canary and petclinic audit commands and omit `--windows-counter-only` from the
+verifier. Where recovery was attempted, replay `canary-control` without stacks
+and `canary-retry --stacks` separately; a passing control never rescues a
+failed retry. This mode still requires verified Windows stacks and the actual
+fork's `jvm-image.tsv`. Optionally supply `--image`, `--pdb` and `--pdbutil`
+together for that exact image; unmatched or aliased functions remain unknown.
+
+First align work, then compare instructions
 per covered ms, CPI and cycles per covered ns (effective GHz). Check privilege
 filters and multiplexing from the actual recordings independently; a template
 label is not proof of equal counter scope. Even matched paths and higher CPI
