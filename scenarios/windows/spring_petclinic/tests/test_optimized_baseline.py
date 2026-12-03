@@ -91,6 +91,27 @@ class ScenarioTests(unittest.TestCase):
                 self.assertTrue(obj._upload.called)
 
 
+class MacPinnedJdkTests(unittest.TestCase):
+    def test_empty_java_property_does_not_break_pin_validation(self):
+        runner = load(MAC / 'mac_spring_petclinic_resources/petclinic_baseline.py', 'baseline')
+        pin = {'runtime': '25.0.5.0.2+1-LTS', 'macos-aarch64.tar.gz': 'test-digest'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / ('jdk-' + pin['runtime'])
+            dest.mkdir()
+            (dest / '.hobl-sha256').write_text(pin['macos-aarch64.tar.gz'])
+            for vendor in ('Microsoft', ''):
+                settings = ('Property settings:\n    java.class.path = \n'
+                            f"    java.runtime.version = {pin['runtime']}\n"
+                            f'    java.vendor = {vendor}\n    os.arch = aarch64\n')
+                with self.subTest(vendor=vendor), patch.object(runner, 'output', return_value=settings):
+                    if vendor:
+                        self.assertEqual(runner.pinned_jdk(root, pin, prepare=True), dest)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'Wrong JDK: java.vendor'):
+                            runner.pinned_jdk(root, pin, prepare=True)
+
+
 class MacRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

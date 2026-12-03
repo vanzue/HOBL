@@ -69,7 +69,11 @@ def pinned_jdk(root, pin, prepare):
     require((dest / '.hobl-sha256').is_file()
             and (dest / '.hobl-sha256').read_text().strip() == sha, f'Unverified JDK at {dest}; re-prep')
     settings = output(str(dest / 'bin/java'), '-XshowSettings:properties', '-version', stderr=subprocess.STDOUT)
-    props = dict(line.strip().split(' = ', 1) for line in settings.splitlines() if ' = ' in line)
+    props = {}
+    for line in settings.splitlines():
+        key, separator, value = line.partition(' = ')
+        if separator:
+            props[key.strip()] = value.strip()
     check_jdk(props, pin)
     print(f"Pinned JDK: {dest} (Microsoft {pin['runtime']}, aarch64)", flush=True)
     return dest
