@@ -63,11 +63,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
             for name in ('Lookup.java', 'lookup.c', 'reference.inc', 'jars.tsv'):
                 self._upload(str(common / 'lookup' / name), inputs, check_modified=False)
             for path in (common / 'paired-jdk.json', source / 'paired-jdk.ps1', source / 'lookup-stage.ps1',
-                         source / 'build-lookup.ps1', source / 'capture-pmu.ps1', source / 'PmuCanary.cs',
+                         source / 'build-lookup.ps1', source / 'capture-pmu.ps1',
+                         source / 'lookup-canary.asm', source / 'lookup-canary.c',
                          source / 'lookup-stacks.wprp', Path('providers', 'petclinic_arm64_pmc.wprp')):
                 self._upload(str(path), self.dut_exec_path, check_modified=False)
             self.lookup_cmd = f'"{self.dut_exec_path}\\lookup-stage.ps1" -workspaceDrive {drive}'
-            self.lookup_canary = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive} -Stage canary'
+            self.lookup_canary = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive} -Stage lookup-canary'
             self._call(['pwsh', self.lookup_cmd + ' -Mode Prepare'], fail_on_exception=False, timeout=900)
             super().setUp()
             if self.trace_started:
@@ -166,7 +167,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self._call(['pwsh', self.lookup_canary], timeout=600)
             finally:
                 self._copy_data_from_remote(self.result_dir)
-            audit(Path(self.result_dir), 'canary')
+            audit(Path(self.result_dir), 'lookup-canary')
             self._call(['pwsh', self.lookup_cmd + ' -Mode Record'], fail_on_exception=False, timeout=3600)
             self.lookup_recorded = True
             return

@@ -11,7 +11,8 @@ $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Componen
 if (!$vs) { throw ' ERROR - Missing MSVC ARM64 toolchain' }
 $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
 $agent = Join-Path $Repo 'org\jacoco\org.jacoco.agent\0.8.13\org.jacoco.agent-0.8.13-runtime.jar'
-foreach ($file in $dev, "$Source\lookup.c","$Source\reference.inc","$Source\Lookup.java","$Jdk\include\jni.h","$Jdk\bin\javac.exe",$agent) {
+foreach ($file in $dev, "$Source\lookup.c","$Source\reference.inc","$Source\Lookup.java","$Jdk\include\jni.h","$Jdk\bin\javac.exe",$agent,
+          "$PSScriptRoot\lookup-canary.asm","$PSScriptRoot\lookup-canary.c") {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw " ERROR - Missing lookup input: $file" }
 }
 Write-Host "Building lookup with $dev and $Jdk using $Repo"
@@ -25,6 +26,8 @@ try {
     $env:Path = "$(Split-Path -Parent $locator);$oldPath"
     & $env:ComSpec /d /c "call `"$dev`" -arch=arm64 >nul && armasm64 -nologo reference.asm ref.obj && cl /nologo /std:c11 /O2 /MT /LD /I`"$Jdk\include`" /I`"$Jdk\include\win32`" `"$Source\lookup.c`" ref.obj /link /MAP:lookup.map /OUT:lookup.dll"
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$out\lookup.dll")) { throw ' ERROR - ARM64 lookup build failed' }
+    & $env:ComSpec /d /c "call `"$dev`" -arch=arm64 >nul && armasm64 -nologo `"$PSScriptRoot\lookup-canary.asm`" counted.obj && cl /nologo /std:c11 /W4 /WX /O2 /MT `"$PSScriptRoot\lookup-canary.c`" counted.obj /link /INCREMENTAL:NO /OUT:lookup-canary.exe"
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$out\lookup-canary.exe" -PathType Leaf)) { throw ' ERROR - ARM64 lookup calibration build failed' }
 } finally {
     $env:Path = $oldPath
     Pop-Location

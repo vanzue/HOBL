@@ -1,11 +1,11 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 param(
-    [Parameter(Mandatory)][ValidateSet('canary','petclinic')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('canary','lookup-canary','petclinic')][string]$Stage,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
     [switch]$Attribution
 )
 $ErrorActionPreference = 'Stop'
-if ($Stage -eq 'canary' -and $Attribution) {
+if ($Stage -ne 'petclinic' -and $Attribution) {
     throw " ERROR - Attribution is a PetClinic fork option, not a canary profile."
 }
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
@@ -18,7 +18,11 @@ function Invoke-Wpr([string[]]$Arguments, [string]$Log) {
     & $wpr @Arguments *> "$out\$Log"
     if ($LASTEXITCODE) { throw " ERROR - WPR $($Arguments -join ' ') failed: $(Get-Content -Raw -LiteralPath "$out\$Log")" }
 }
-if ($Stage -ne 'petclinic') { Add-Type -Path (Join-Path $PSScriptRoot 'PmuCanary.cs') }
+if ($Stage -eq 'canary') { Add-Type -Path (Join-Path $PSScriptRoot 'PmuCanary.cs') }
+if ($Stage -eq 'lookup-canary') {
+    $fixedCanary = Join-Path (Split-Path -Parent $out) 'lookup\lookup-canary.exe'
+    if (!(Test-Path -LiteralPath $fixedCanary -PathType Leaf)) { throw " ERROR - Missing native calibration: $fixedCanary" }
+}
 Invoke-Wpr @('-pmcsources') 'sources.txt'
 Invoke-Wpr @('-pmcsessions') 'sessions-before.txt'
 if ((Get-Content -Raw -LiteralPath "$out\sessions-before.txt").Trim() -notmatch '^No PMC profile sources are being used\.$') {
@@ -28,7 +32,10 @@ Invoke-Wpr @('-start', "${profile}!Trace.Verbose", '-filemode', '-instancename',
 $start = [Diagnostics.Stopwatch]::GetTimestamp()
 try {
     Invoke-Wpr @('-pmcsessions') 'sessions-during.txt'
-    if ($Stage -ne 'petclinic') {
+    if ($Stage -eq 'lookup-canary') {
+        & $fixedCanary "$out\blocks.csv" 13 19 $start
+        if ($LASTEXITCODE) { throw " ERROR - Native lookup calibration failed (exit $LASTEXITCODE)" }
+    } elseif ($Stage -eq 'canary') {
         [PmuCanary]::Run("$out\blocks.csv", 13, 19, $start)
     } else {
         $extra = @()

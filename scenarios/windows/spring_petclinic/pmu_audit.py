@@ -1,4 +1,4 @@
-"""Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|canary-control|canary-retry|petclinic."""
+"""Replay a gated N1X job: python pmu_audit.py RESULT_DIR canary|canary-control|canary-retry|lookup-canary|petclinic."""
 import csv
 import re
 import sys
@@ -13,6 +13,10 @@ else:
 
 
 CANARIES = ('canary', 'canary-control', 'canary-retry')
+CANARY_STAGES = (*CANARIES, 'lookup-canary')
+FIXED_N = 1 << 22
+# mov; cbz; (add; subs; b.ne) * n; mov; ret. The recorded bytes are from the executing process.
+FIXED_HEX = '010080d2800000b42100008b000400f1c1ffff54e00301aac0035fd6'
 
 
 class CanaryCounterCutoff(ValueError):
@@ -113,30 +117,42 @@ def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=
                 effective_ghz=cyc/(ms*1e6) if ms else None), ledger
 
 
-def canary(trace, sources, blocks, folder):
-    expected = {(p, c, n) for p in ('early', 'rewake', 'late') for c in (13, 19) for n in (0, 32, 64)}
-    keys = [(r['phase'], int(r['cpu']), int(r['repetitions'])) for r in blocks]
-    if len(keys) != len(expected) or set(keys) != expected:
-        raise ValueError('Missing or duplicated canary blocks')
+def canary(trace, sources, blocks, folder, fixed=False):
+    sizes = (0, FIXED_N, 2*FIXED_N) if fixed else (0, 32, 64)
+    expected = [(p, c, order, n) for p in ('early', 'rewake', 'late')
+                for order in (('forward', 'reverse') if fixed else ('',))
+                for c in ((19, 13) if order == 'reverse' else (13, 19))
+                for n in (sizes[::-1] if order == 'reverse' else sizes)]
+    keys = [(r['phase'], int(r['cpu']), r.get('order', ''), int(r['repetitions'])) for r in blocks]
+    if len(keys) != len(expected) or set(keys) != set(expected) or (fixed and keys != expected):
+        raise ValueError('Missing, duplicate or reordered canary blocks')
     workers = {(int(r['cpu']), int(r['tid'])) for r in blocks}
     if len(workers) != 2 or len({tid for _, tid in workers}) != 2 or any(
             int(a['end_qpc']) > int(b['start_qpc']) for a, b in zip(blocks, blocks[1:])):
         raise ValueError('Unexpected worker identity or overlapping canary blocks')
-    crc, checksums, zeros = 0, {0: 0}, bytes(1024 * 1024)
-    for n in range(1, 65):
-        crc = zlib.crc32(zeros, crc)
-        if n in (32, 64):
-            checksums[n] = crc
+    checksums = {n: n*(n+1)//2 for n in sizes}
+    if not fixed:
+        crc, zeros = 0, bytes(1024 * 1024)
+        for n in range(1, 65):
+            crc = zlib.crc32(zeros, crc)
+            if n in (32, 64):
+                checksums[n] = crc
     rows, ledger, groups = [], [], {}
     cutoff_blocks = set()
-    for (phase, cpu, n), r in zip(keys, blocks):
+    result_key = 'result' if fixed else 'crc'
+    for (phase, cpu, order, n), r in zip(keys, blocks):
         lo, hi = int(r['start_qpc']), int(r['end_qpc'])
-        if int(r['frequency']) != trace.frequency or int(r['crc']) != checksums[n]:
+        if fixed and r.get('kernel_hex') != FIXED_HEX:
+            raise ValueError('Wrong executing ARM64 calibration loop')
+        if int(r['frequency']) != trace.frequency or int(r[result_key]) != checksums[n]:
             raise ValueError('Canary QPC frequency or native workload checksum mismatch')
-        row, entries = measure(trace, sources, int(r['tid']), lo, hi, f'{phase}-{cpu}-{n}', core=cpu)
-        row.update(phase=phase, cpu=cpu, repetitions=n, crc=int(r['crc']),
+        label = f'{phase}-{cpu}-{order}-{n}' if fixed else f'{phase}-{cpu}-{n}'
+        row, entries = measure(trace, sources, int(r['tid']), lo, hi, label, core=cpu)
+        row.update(phase=phase, cpu=cpu, repetitions=n, **{result_key: int(r[result_key])},
                    trace_age_s=(lo-trace.start)/trace.frequency)
-        groups.setdefault((phase, cpu), {})[n] = row
+        if fixed:
+            row.update(order=order, kernel_hex=r['kernel_hex'], expected_net_instructions=3*n)
+        groups.setdefault((phase, cpu, order), {})[n] = row
         rows.append(row)
         ledger.extend(entries)
         reasons = {e['reason'] for e in entries}
@@ -144,8 +160,8 @@ def canary(trace, sources, blocks, folder):
             cutoff_blocks.add(row['window'])
     failed = []
     cutoff_only = True
-    for (phase, cpu), group in groups.items():
-        empty, one, two = (group[n] for n in (0, 32, 64))
+    for (phase, cpu, order), group in groups.items():
+        empty, one, two = (group[n] for n in sizes)
         incomplete = {x['window'] for x in group.values() if not x['accepted'] or x['excluded']
                       or x['boundaries'] or x['scheduled_coverage_pct'] < 90}
         age_lo, age_hi = {'early': (0, 4), 'rewake': (4, 15), 'late': (24, 30)}[phase]
@@ -155,8 +171,14 @@ def canary(trace, sources, blocks, folder):
         if not incomplete and one['instructions'] > empty['instructions']:
             ratio = (two['instructions'] - empty['instructions']) / (one['instructions'] - empty['instructions'])
         ok = timing and ratio is not None and 1.9 <= ratio <= 2.1
+        if fixed:
+            empty['measured_over_expected'] = None
+            for x in (one, two):
+                actual = None if incomplete else (x['instructions']-empty['instructions']) / x['expected_net_instructions']
+                x['measured_over_expected'] = actual
+                ok = ok and actual is not None and .95 <= actual <= 1.05
         if not ok:
-            failed.append(f'{phase}/CPU{cpu}')
+            failed.append(f'{phase}/CPU{cpu}' + (f'/{order}' if fixed else ''))
             cutoff_only = cutoff_only and timing and bool(incomplete) and incomplete <= cutoff_blocks
         for x in group.values():
             x.update(instruction_ratio_2N_N=ratio, timing_ok=timing, group_pass=ok)
@@ -215,7 +237,7 @@ def petclinic(trace, sources, windows, clocks, folder):
 
 
 def audit(result, stage, stacks=False):
-    if (stage not in (*CANARIES, 'petclinic') or (stage == 'canary-control' and stacks)
+    if (stage not in (*CANARY_STAGES, 'petclinic') or (stage in ('canary-control', 'lookup-canary') and stacks)
             or (stage == 'canary-retry' and not stacks)):
         raise ValueError(f'Unexpected PMU stage/stack mode: {stage}, stacks={stacks}')
     folder = result / ('pmu-' + stage)
@@ -224,7 +246,14 @@ def audit(result, stage, stacks=False):
     sources = {name: int(source) for source, name in pairs}
     if len(pairs) != 2 or len(sources) != 2 or len(set(sources.values())) != 2:
         raise ValueError('The DUT did not report both distinct counter source IDs')
-    if stage in CANARIES:
+    if stage == 'lookup-canary':
+        before, during = [(folder / f'sessions-{when}.txt').read_text(encoding='utf-8-sig').strip()
+                          for when in ('before', 'during')]
+        active = re.findall(r'\b(\w+)\((\d+)\)', during)
+        if (before != 'No PMC profile sources are being used.' or during.count('Logger Id') != 1
+                or len(active) != 2 or {n: int(i) for n, i in active} != sources):
+            raise ValueError('Exclusive lookup calibration counter sources not verified')
+    if stage in CANARY_STAGES:
         windows = read(folder / 'blocks.csv')
         tid_key = 'tid'
     else:
@@ -242,9 +271,9 @@ def audit(result, stage, stacks=False):
     if not stacks and trace.sampled_profiles:
         raise ValueError(f'{stage}: PMU-only ETL contains {trace.sampled_profiles} SampledProfile events')
     cutoff = None
-    if stage in CANARIES:
+    if stage in CANARY_STAGES:
         try:
-            canary(trace, sources, windows, folder)
+            canary(trace, sources, windows, folder, fixed=stage == 'lookup-canary')
         except CanaryCounterCutoff as exc:
             if not stacks:
                 raise
@@ -278,6 +307,6 @@ def audit(result, stage, stacks=False):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 3 or sys.argv[2] not in (*CANARIES, 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
+    if len(sys.argv) < 3 or sys.argv[2] not in (*CANARY_STAGES, 'petclinic') or sys.argv[3:] not in ([], ['--stacks']):
         sys.exit(__doc__ + ' Add --stacks only to replay historical counters + native stacks ETLs.')
     audit(Path(sys.argv[1]), sys.argv[2], stacks='--stacks' in sys.argv[3:])
