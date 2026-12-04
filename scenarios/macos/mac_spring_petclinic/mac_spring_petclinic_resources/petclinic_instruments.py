@@ -92,7 +92,7 @@ def resolve(prepare, preflight=False, pmu=False):
                        'Verify lab App Store authorization, first-launch setup and Instruments permissions.')
 
 
-def capture(exe, env, instruments, path, command, gate=None):
+def capture(exe, env, instruments, path, command, gate=None, *, role='fork', work_env=None, **work_stdio):
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
     notice = 'hobl.petclinic.' + uuid.uuid4().hex
     token, state = ctypes.c_int(), ctypes.c_int()
@@ -104,15 +104,21 @@ def capture(exe, env, instruments, path, command, gate=None):
             raise RuntimeError('Cannot prime Instruments readiness notification')
         target = ['--all-processes']
         if gate:
-            runner = subprocess.Popen(command, env=dict(os.environ, HOBL_PMU_GATE=str(gate)))
+            gate_key = 'HOBL_PMU_GATE' if role == 'fork' else 'HOBL_PARENT_PMU_GATE'
+            child_env = dict(os.environ if work_env is None else work_env)
+            child_env[gate_key] = str(gate)
+            start_utc, start = time.time_ns(), time.perf_counter_ns()
+            runner = subprocess.Popen(command, env=child_env, **work_stdio)
             deadline = time.monotonic() + 600
-            while not (markers := list(gate.glob('fork-*'))):
+            while not (markers := list(gate.glob(role + '-*'))):
                 if runner.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError('No Surefire fork announced before recorder attach')
+                    raise RuntimeError(f'No {role} JVM announced before recorder attach')
                 time.sleep(0.1)
             marker, = markers
-            pid = int(marker.name.removeprefix('fork-'))
-            print(f'Attaching CPU Counters to Surefire PID {pid}', flush=True)
+            pid = int(marker.name.removeprefix(role + '-'))
+            if pid <= 0:
+                raise ValueError('Invalid announced JVM PID')
+            print(f'Attaching CPU Counters to {role} JVM PID {pid}', flush=True)
             target = ['--attach', str(pid)]
         rec = subprocess.Popen([exe, 'record', '--no-prompt', *instruments, *target,
                                 '--output', path, '--notify-tracing-started', notice], env=env)
@@ -127,9 +133,11 @@ def capture(exe, env, instruments, path, command, gate=None):
             else:
                 raise RuntimeError('Instruments did not start; workload not launched')
             if gate:
+                ready_utc = time.time_ns()
                 (gate / 'ready').touch()
                 if runner.wait(timeout=1800):
                     raise RuntimeError('PetClinic runner failed after recorder attach')
+                elapsed, end_utc = time.perf_counter_ns() - start, time.time_ns()
                 # The target JVM normally exits before the runner exports its JFR.
                 if rec.poll() not in (0, None):
                     raise RuntimeError(f'Attached recorder exited with {rec.returncode}')
@@ -155,6 +163,56 @@ def capture(exe, env, instruments, path, command, gate=None):
             except subprocess.TimeoutExpired:
                 runner.terminate()
                 runner.wait(timeout=15)
+    if gate:
+        return dict(role=role, pid=pid, command_start_utc_ns=start_utc, ready_utc_ns=ready_utc,
+                    command_end_utc_ns=end_utc, command_wall_ns=elapsed)
+
+
+def parent_command(recorder, role, command, env, cwd, stream, out):
+    if role not in ('package', 'test') or command[-1] != role:
+        raise ValueError('Unexpected parent capture command')
+    exe, dev_env, instruments, raw = recorder
+    with tempfile.TemporaryDirectory(prefix='hobl-parent-') as tmp:
+        gate = Path(tmp)
+        info = capture(exe, dev_env, instruments, raw / (role + '.trace'), command, gate, role=role,
+                       work_env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
+        ids = {}
+        for marker in gate.glob('caller-*'):
+            pid, java_tid, kernel_tid = map(int, marker.name.split('-')[1:])
+            if pid != info['pid'] or min(java_tid, kernel_tid) <= 0 or java_tid in ids or kernel_tid in ids.values():
+                raise RuntimeError('Ambiguous Maven caller identity')
+            ids[java_tid] = kernel_tid
+        if not ids:
+            raise RuntimeError(f'{role}: no instrumented Maven goal caller')
+        info['java_to_kernel_tid'] = ids
+        (out / (role + '-capture.json')).write_text(json.dumps(info, indent=2))
+        return info
+
+
+def archive_parents(recorder, out):
+    exe, dev_env, _, raw = recorder
+    errors = []
+    for role in ('package', 'test'):
+        trace = raw / (role + '.trace')
+        if not trace.is_dir():
+            errors.append(f'{role}: trace not recorded')
+            continue
+        try:
+            subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, out / (role + '.trace.zip')],
+                           check=True, timeout=600)
+            toc = out / (role + '.toc.xml')
+            subprocess.run([exe, 'export', '--input', trace, '--toc', '--output', toc], env=dev_env,
+                           check=True, timeout=180)
+            doc = ET.parse(toc)
+            proc, = doc.findall('.//run/info/target/process')
+            pid = json.loads((out / (role + '-capture.json')).read_text())['pid']
+            if (proc.get('type') != 'attached' or proc.get('name') != 'java' or proc.get('pid') != str(pid)
+                    or not any(t.get('schema') == PMU_SCHEMA for t in doc.iter('table'))):
+                raise ValueError('wrong target or missing PMU schema')
+        except (OSError, ValueError, ET.ParseError, subprocess.SubprocessError) as exc:
+            errors.append(f'{role}: {exc}')
+    if errors:
+        raise RuntimeError('; '.join(errors))
 
 
 def verify_tables(exe, env, trace, toc, pmu=False):

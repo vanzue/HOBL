@@ -1,4 +1,5 @@
 import csv
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -67,8 +68,15 @@ def check_fork_jdk(props, pin):
         require(props.get(key) == value, f'Wrong paired JDK: {key}={props.get(key)}, expected {value}')
 
 
-def timed(command, env, log, boundaries=None):
+def timed(command, env, log, boundaries=None, parent_recorder=None):
     with log.open('wb') as stream:
+        if parent_recorder:
+            from petclinic_instruments import parent_command
+            info = parent_command(parent_recorder, command[-1], command, env, SRC, stream, log.parent / 'parent-pmu')
+            elapsed = info['command_wall_ns']
+            boundaries.append((command[-1], info['command_start_utc_ns'] // 1_000_000,
+                               info['command_end_utc_ns'] // 1_000_000, elapsed))
+            return elapsed / 1e9
         if boundaries is not None:
             epoch = time.time_ns() // 1_000_000
         start = time.perf_counter_ns()
@@ -82,7 +90,7 @@ def timed(command, env, log, boundaries=None):
     return elapsed / 1e9
 
 
-def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=False):
+def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=False, parent_pmu=False):
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64', 'Native Apple Silicon required')
     require(not any(os.environ.get(k) for k in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS',
                                                 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH')), 'Unexpected JVM/Maven overrides')
@@ -124,6 +132,7 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=Fa
     require(folder.stat().st_dev == ROOT.stat().st_dev, 'Output and workspace volumes differ')
     timed([wrapper, repo_arg, 'clean'], env, folder / 'clean.log')
     build_env = test_env = env
+    parent_recorder = None
     if phase_probe:
         bundle = folder / ('phaseclock-' + uuid.uuid4().hex)
         java = jdk / 'bin/java'
@@ -133,15 +142,28 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=Fa
         test_env = dict(env, JAVA_TOOL_OPTIONS=opts + 'test"')
         if hibernate:
             test_env['JAVA_TOOL_OPTIONS'] += ' -Dhobl.hibernateProbe=true'
-        if mac_pmu:
+        if parent_pmu:
+            from petclinic_instruments import resolve
+            (folder / 'parent-pmu').mkdir()
+            parent_recorder = resolve(False, pmu=True)
+            build_env['JAVA_TOOL_OPTIONS'] += ' --enable-native-access=ALL-UNNAMED'
+        if mac_pmu or parent_pmu:
             test_env['JAVA_TOOL_OPTIONS'] += ' --enable-native-access=ALL-UNNAMED -Dhobl.macPmu=true'
         if attribution:
             shutil.copyfile(ROOT / 'libhobl_jitmap.dylib', bundle / 'libhobl_jitmap.dylib')
             test_env['JAVA_TOOL_OPTIONS'] += ' ' + ' '.join((src / 'attribution.options').read_text().splitlines())
     boundaries = [] if phase_probe else None
-    build = timed([wrapper, '-o', repo_arg, '-DskipTests', 'package'], build_env, folder / 'package.log', boundaries)
     order = ['-Dsurefire.runOrder=alphabetical'] if attribution else []
-    test = timed([wrapper, '-o', repo_arg, *order, 'test'], test_env, folder / 'test.log', boundaries)
+    with (tempfile.TemporaryDirectory(prefix='hobl-maven-traces-') if parent_pmu else nullcontext()) as tmp:
+        if parent_pmu:
+            from petclinic_instruments import archive_parents
+            parent_recorder = (*parent_recorder, Path(tmp))
+        try:
+            build = timed([wrapper, '-o', repo_arg, '-DskipTests', 'package'], build_env, folder / 'package.log', boundaries, parent_recorder)
+            test = timed([wrapper, '-o', repo_arg, *order, 'test'], test_env, folder / 'test.log', boundaries, parent_recorder)
+        finally:
+            if parent_pmu:
+                archive_parents(parent_recorder, folder / 'parent-pmu')
     if phase_probe:
         with (bundle / 'commands.csv').open('x', newline='') as stream:
             csv.writer(stream).writerows([('phase', 'start_utc_ms', 'end_utc_ms', 'wall_ns'), *boundaries])
@@ -172,7 +194,7 @@ def main(mode, phase_probe=False, hibernate=False, mac_pmu=False, attribution=Fa
         suite = ET.parse(report)
         report_props = {p.get('name'): p.get('value') for p in suite.findall('./properties/property')}
         cases = list(suite.iter('testcase'))
-        if attribution and not report_props and cases and all(c.find('skipped') is not None for c in cases):
+        if (attribution or parent_pmu) and not report_props and cases and all(c.find('skipped') is not None for c in cases):
             continue
         props = report_props
         check_fork_jdk(props, pin)
@@ -196,6 +218,8 @@ if __name__ == '__main__':
     opts = sys.argv[2:]
     if not ((sys.argv[1] == 'prep' and opts in ([], ['--attribution'])) or
             (sys.argv[1].isdigit() and opts in ([], ['--phase-probe'], ['--phase-probe', '--hibernate'],
-                ['--phase-probe', '--hibernate', '--mac-pmu'], ['--phase-probe', '--hibernate', '--attribution', '--mac-pmu']))):
+                ['--phase-probe', '--hibernate', '--mac-pmu'], ['--phase-probe', '--hibernate', '--attribution', '--mac-pmu'],
+                ['--phase-probe', '--hibernate', '--parent-pmu']))):
         raise ValueError('Unexpected full-volume runner arguments')
-    main(sys.argv[1], '--phase-probe' in opts, '--hibernate' in opts, '--mac-pmu' in opts, '--attribution' in opts)
+    main(sys.argv[1], '--phase-probe' in opts, '--hibernate' in opts, '--mac-pmu' in opts, '--attribution' in opts,
+         '--parent-pmu' in opts)

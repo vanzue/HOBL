@@ -76,13 +76,16 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                     .getInputArguments().stream().noneMatch(s -> s.startsWith("-javaagent:") &&
                     s.contains("org.jacoco.agent-0.8.13-runtime.jar")))
                 throw new IllegalStateException("Actual test fork missing baseline JaCoCo");
-            if (role.equals("fork") && Boolean.getBoolean("hobl.macPmu") && System.getenv("HOBL_PMU_GATE") != null) {
-                var gate = java.nio.file.Path.of(System.getenv("HOBL_PMU_GATE"));
-                java.nio.file.Files.createFile(gate.resolve("fork-" + ProcessHandle.current().pid()));
+            String gatePath = role.equals("fork")
+                    ? (Boolean.getBoolean("hobl.macPmu") ? System.getenv("HOBL_PMU_GATE") : null)
+                    : System.getenv("HOBL_PARENT_PMU_GATE");
+            if (gatePath != null) {
+                var gate = java.nio.file.Path.of(gatePath);
+                java.nio.file.Files.createFile(gate.resolve(role + "-" + ProcessHandle.current().pid()));
                 long deadline = System.nanoTime() + 120_000_000_000L;
                 while (!java.nio.file.Files.exists(gate.resolve("ready"))) {
                     if (System.nanoTime() >= deadline || java.nio.file.Files.exists(gate.resolve("abort")))
-                        throw new IllegalStateException("Instruments did not attach to Surefire fork");
+                        throw new IllegalStateException("Instruments did not attach to " + role + " JVM");
                     Thread.sleep(25);
                 }
             }
@@ -128,6 +131,8 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
                         super.visitCode();
                         mv.visitLdcInsn(owner.replace('/', '.') + "::" + name + desc);
                         if (name.equals("executeMojo") && desc.startsWith("(Lorg/apache/maven/execution/MavenSession;Lorg/apache/maven/plugin/MojoExecution;")) {
+                            if (System.getenv("HOBL_PARENT_PMU_GATE") != null)
+                                mv.visitMethodInsn(INVOKESTATIC,"hobl/phase/PhaseHook","identifyParentCaller","()V",false);
                             mv.visitVarInsn(ALOAD,2);
                             mv.visitMethodInsn(INVOKEVIRTUAL,"org/apache/maven/plugin/MojoExecution","getMojoDescriptor","()Lorg/apache/maven/plugin/descriptor/MojoDescriptor;",false);
                             mv.visitMethodInsn(INVOKEVIRTUAL,"org/apache/maven/plugin/descriptor/MojoDescriptor","getFullGoalName","()Ljava/lang/String;",false);

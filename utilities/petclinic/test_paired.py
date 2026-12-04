@@ -420,6 +420,66 @@ class InstrumentsTests(unittest.TestCase):
                 self.assertEqual(instruments.verify_tables('xctrace', {}, Path(tmp), toc, True),
                                  [f'PMU={instruments.PMU_SCHEMA}'])
 
+    def test_parent_recording_waits_for_each_actual_maven_pid_not_fork(self):
+        for role, pid in [('package', '17'), ('test', '41')]:
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                lib, child, rec = Mock(), Mock(), Mock()
+                lib.notify_register_check.return_value = 0
+                def notify(token, state):
+                    state._obj.value = 1
+                    return 0
+                lib.notify_check.side_effect = notify
+                gate = None
+                def launch(cmd, env, **kwargs):
+                    nonlocal gate
+                    if cmd[0] == 'mvnw':
+                        gate = Path(env['HOBL_PARENT_PMU_GATE'])
+                        self.assertNotIn('HOBL_PMU_GATE', env)
+                        self.assertEqual(env['JAVA_HOME'], 'pinned')
+                        self.assertEqual(kwargs['cwd'], root)
+                        (gate / 'fork-999').touch()
+                        (gate / (role + '-' + pid)).touch()
+                        return child
+                    self.assertFalse((gate / 'ready').exists())
+                    self.assertEqual(cmd[cmd.index('--attach') + 1], pid)
+                    self.assertNotIn('--all-processes', cmd)
+                    return rec
+                def done(timeout):
+                    self.assertTrue((gate / 'ready').is_file())
+                    (gate / ('caller-' + pid + '-3-87123')).touch()
+                    child.poll.return_value = 0
+                    return 0
+                child.poll.return_value = None
+                child.wait.side_effect = done
+                rec.poll.side_effect = [None, 0, 0]
+                with patch.object(instruments.ctypes, 'CDLL', return_value=lib), \
+                     patch.object(instruments.subprocess, 'Popen', side_effect=launch):
+                    info = instruments.parent_command(('xctrace', {}, ['--template', 'CPU Counters'], root),
+                        role, ['mvnw', '-o', role], {'JAVA_HOME': 'pinned'}, root, None, root)
+                self.assertEqual((info['pid'], info['java_to_kernel_tid']), (int(pid), {3: 87123}))
+                self.assertLessEqual(info['command_start_utc_ns'], info['ready_utc_ns'])
+                self.assertLessEqual(info['ready_utc_ns'], info['command_end_utc_ns'])
+
+    def test_parent_archive_preserves_both_raw_traces_but_rejects_wrong_attachment(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for role in ('package', 'test'):
+                (root / (role + '.trace')).mkdir()
+                (root / (role + '-capture.json')).write_text(json.dumps({'pid': 31}))
+            def export(cmd, **kwargs):
+                if cmd[0] == '/usr/bin/ditto':
+                    cmd[-1].touch()
+                else:
+                    pid = 31 if cmd[-1].name.startswith('test.') else 77
+                    cmd[-1].write_text(f'<trace-toc><run><info><target><process type="attached" name="java" pid="{pid}"/>'
+                        f'</target></info><data><table schema="{instruments.PMU_SCHEMA}"/></data></run></trace-toc>')
+            with patch.object(instruments.subprocess, 'run', side_effect=export), \
+                 self.assertRaisesRegex(RuntimeError, 'package: wrong target'):
+                instruments.archive_parents(('xctrace', {}, [], root), root)
+            self.assertTrue(all((root / (r + '.trace.zip')).is_file() for r in ('package', 'test')))
+
     def test_pmu_slices_use_kernel_tid_and_exclude_edges_and_migrations(self):
         def row(sub, ms, core, tid, ins, cyc):
             return (f'<row><core>{core}</core><event-time>{ms * 1000000}</event-time>'

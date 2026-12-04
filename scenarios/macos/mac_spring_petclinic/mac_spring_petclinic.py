@@ -26,6 +26,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'pmu_smoke', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
+    Params.setDefault(module, 'parent_pmu', '0')
     Params.setDefault(module, 'hibernate_attribution', '0')
     Params.setDefault(module, 'lookup_control', '0')
 
@@ -37,6 +38,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        parent = Params.get(self.module, 'parent_pmu')
+        self.parent_pmu = parent == '1'
+        if parent not in ('0', '1') or (self.parent_pmu and (
+                not self.paired or self.loops != '1' or Params.get('global', 'iterations') != '1'
+                or any(Params.get(self.module, k) != '1' for k in ('hibernate_probe', 'hibernate_pmu'))
+                or any(Params.get(self.module, k) != '0' for k in ('lookup_control', 'hibernate_attribution')))):
+            raise ValueError('parent_pmu requires one paired Hibernate PMU run without lookup or attribution')
         lookup = Params.get(self.module, 'lookup_control')
         if lookup not in ('0', '1'):
             raise ValueError('lookup_control must be 0 or 1')
@@ -168,6 +176,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                            fail_on_exception=False, timeout=3600)
                 continue
             if self.paired:
+                if self.parent_pmu:
+                    self._call(['/usr/bin/python3', f'"{self.runner}" {i + 1} --phase-probe --hibernate --parent-pmu'],
+                               fail_on_exception=False, timeout=3600)
+                    continue
                 self._call(['/usr/bin/python3', f'"{self.recorder}" record "{self.runner}" {i + 1}{self.focus_arg}{self.pmu_arg}'],
                            fail_on_exception=False, timeout=3600)
                 continue

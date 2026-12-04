@@ -54,6 +54,7 @@ public final class PhaseHook {
     private static final AtomicBoolean first = new AtomicBoolean(true);
     private static final class State {
         long sequence;
+        boolean callerIdentified;
         final ArrayDeque<Span> stack = new ArrayDeque<>();
     }
     private static final ThreadLocal<State> states = ThreadLocal.withInitial(State::new);
@@ -86,6 +87,23 @@ public final class PhaseHook {
     }
     // Darwin's Instruments TID is not the task-local Mach port used by HotSpot.
     public static String macKernelTid() {
+        return "mac_tid=" + kernelThreadId();
+    }
+    public static void identifyParentCaller() {
+        var s = states.get();
+        if (s.callerIdentified) return;
+        var thread = Thread.currentThread();
+        if (thread.isVirtual()) throw new IllegalStateException("Expected a Maven platform thread");
+        var gate = Path.of(System.getenv("HOBL_PARENT_PMU_GATE"));
+        try {
+            java.nio.file.Files.createFile(gate.resolve("caller-" + ProcessHandle.current().pid() + "-"
+                    + thread.threadId() + "-" + kernelThreadId()));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot save Maven caller identity", e);
+        }
+        s.callerIdentified = true;
+    }
+    private static long kernelThreadId() {
         try (var arena = Arena.ofConfined()) {
             var linker = Linker.nativeLinker();
             var fn = linker.downcallHandle(linker.defaultLookup().find("pthread_threadid_np").orElseThrow(),
@@ -93,9 +111,9 @@ public final class PhaseHook {
             var id = arena.allocate(ValueLayout.JAVA_LONG);
             if ((int)fn.invokeExact(MemorySegment.NULL, id) != 0 || id.get(ValueLayout.JAVA_LONG, 0) <= 0)
                 throw new IllegalStateException("Missing Darwin kernel thread ID");
-            return "mac_tid=" + id.get(ValueLayout.JAVA_LONG, 0);
+            return id.get(ValueLayout.JAVA_LONG, 0);
         } catch (Throwable t) {
-            throw new IllegalStateException("Cannot identify Hibernate caller for Instruments", t);
+            throw new IllegalStateException("Cannot identify caller for Instruments", t);
         }
     }
     public static void leave(boolean failed) {
