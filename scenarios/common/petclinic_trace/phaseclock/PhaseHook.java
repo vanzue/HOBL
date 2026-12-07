@@ -98,6 +98,35 @@ public final class PhaseHook {
             throw new IllegalStateException("Cannot identify Hibernate caller for Instruments", t);
         }
     }
+    // Pin only the current OS thread (Maven/javac calling thread) to one logical core on Windows.
+    public static void pinWindowsCore(int core, Path outFile) {
+        if (core < 0 || core >= 64) throw new IllegalArgumentException("Invalid Windows core index: " + core);
+        try (var arena = Arena.ofConfined()) {
+            var linker = Linker.nativeLinker();
+            var k32 = SymbolLookup.libraryLookup("kernel32.dll", arena);
+            var getThread = linker.downcallHandle(k32.find("GetCurrentThread").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS));
+            var getTid = linker.downcallHandle(k32.find("GetCurrentThreadId").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            var getCpu = linker.downcallHandle(k32.find("GetCurrentProcessorNumber").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT));
+            var setAff = linker.downcallHandle(k32.find("SetThreadAffinityMask").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            long mask = 1L << core;
+            int tid = (int) getTid.invokeExact();
+            int cpuBefore = (int) getCpu.invokeExact();
+            MemorySegment handle = (MemorySegment) getThread.invokeExact();
+            long prevMask = (long) setAff.invokeExact(handle, mask);
+            if (prevMask == 0L) throw new IllegalStateException("SetThreadAffinityMask failed for core " + core);
+            int cpuAfter = (int) getCpu.invokeExact();
+            String report = String.format(
+                "requested_core=%d%nos_tid=%d%njava_thread=%s%nprevious_mask=0x%x%nnew_mask=0x%x%ncpu_before=%d%ncpu_after=%d%n",
+                core, Integer.toUnsignedLong(tid), Thread.currentThread().getName(), prevMask, mask, cpuBefore, cpuAfter);
+            java.nio.file.Files.writeString(outFile, report);
+        } catch (Throwable t) {
+            throw new IllegalStateException("Cannot pin calling thread to Windows core " + core, t);
+        }
+    }
     public static void leave(boolean failed) {
         var e = states.get().stack.pop(); e.end();
         e.threadCpu = cpu.getCurrentThreadCpuTime() - e.threadCpu;

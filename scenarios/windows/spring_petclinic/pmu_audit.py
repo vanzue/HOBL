@@ -74,6 +74,8 @@ def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=
         selection = [(r, r.start < max(lefts)+margin or r.end > min(rights)-margin) for r in runs
                      if r.end > min(lefts)-margin and r.start < max(rights)+margin]
     ins = cyc = covered = scheduled = accepted = edges = rejected = 0
+    extra_names = [n for n in trace.names if n not in ('InstructionRetired', 'CycleCount')]
+    extra_totals = {n: 0 for n in extra_names}
     ledger = []
     for r, boundary in selection:
         overlap = max(0, min(hi, r.end) - max(lo, r.start))
@@ -90,7 +92,9 @@ def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=
             reason = 'post-last-good'
         elif r.left is None or r.right is None:
             reason = 'missing-snapshot'
-        elif r.end <= r.start or any(b <= a for a, b in zip(r.left, r.right)):
+        elif r.end <= r.start or any(
+                (b <= a if name in ('InstructionRetired', 'CycleCount') else b < a)
+                for name, a, b in zip(trace.names, r.left, r.right)):
             reason = 'nonmonotone'
         else:
             reason = 'accepted'
@@ -100,6 +104,8 @@ def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=
             di, dc = vals['InstructionRetired'], vals['CycleCount']
             ins += di
             cyc += dc
+            for n in extra_names:
+                extra_totals[n] += vals[n]
             accepted += 1
             covered += r.end - r.start
         elif not boundary:
@@ -108,13 +114,16 @@ def measure(trace, sources, tid, lo, hi, label, core=None, alternate=(), margin=
                            overlap_ticks=overlap, reason=reason, last_good_instructions=cuts[trace.names.index('InstructionRetired')],
                            last_good_cycles=cuts[trace.names.index('CycleCount')], instructions=di, cycles=dc))
     ms = covered * 1000 / trace.frequency
-    return dict(window=label, tid=tid, start_qpc=lo, end_qpc=hi, wall_ms=(hi-lo)*1000/trace.frequency,
-                scheduled_ms=scheduled*1000/trace.frequency, covered_ms=ms,
-                scheduled_coverage_pct=100*covered/scheduled if scheduled else None,
-                accepted=accepted, boundaries=edges, excluded=rejected, instructions=ins if accepted else None,
-                cycles=cyc if accepted else None, cpi=cyc/ins if ins else None,
-                instructions_per_covered_ms=ins/ms if ms else None, cycles_per_covered_ms=cyc/ms if ms else None,
-                effective_ghz=cyc/(ms*1e6) if ms else None), ledger
+    summary = dict(window=label, tid=tid, start_qpc=lo, end_qpc=hi, wall_ms=(hi-lo)*1000/trace.frequency,
+                   scheduled_ms=scheduled*1000/trace.frequency, covered_ms=ms,
+                   scheduled_coverage_pct=100*covered/scheduled if scheduled else None,
+                   accepted=accepted, boundaries=edges, excluded=rejected, instructions=ins if accepted else None,
+                   cycles=cyc if accepted else None, cpi=cyc/ins if ins else None,
+                   instructions_per_covered_ms=ins/ms if ms else None, cycles_per_covered_ms=cyc/ms if ms else None,
+                   effective_ghz=cyc/(ms*1e6) if ms else None)
+    for n in extra_names:
+        summary[n] = extra_totals[n] if accepted else None
+    return summary, ledger
 
 
 def canary(trace, sources, blocks, folder, fixed=False):
@@ -196,10 +205,11 @@ def petclinic(trace, sources, windows, clocks, folder):
     rows, ledger = [], []
     if len(windows) != 2:
         raise ValueError('Expected two separate JFR build windows')
+    extra_names = [n for n in trace.names if n not in ('InstructionRetired', 'CycleCount')]
     for i, w in enumerate(sorted(windows, key=lambda x: utc_ns(x['start_utc'])), 1):
         row = dict.fromkeys(('window tid start_qpc end_qpc wall_ms scheduled_ms covered_ms scheduled_coverage_pct '
                              'accepted boundaries excluded instructions cycles cpi instructions_per_covered_ms '
-                             'cycles_per_covered_ms effective_ghz').split())
+                             'cycles_per_covered_ms effective_ghz').split() + extra_names)
         row.update(window=f'build-{i}', tid=w['os_tid'], call=i, span_id=w['span_id'], pid=w['pid'],
                    start_utc=w['start_utc'], end_utc=w['end_utc'], jfr_cpu_ms=None, jfr_coverage_pct=None,
                    coverage_pass=False, error='')
@@ -242,16 +252,17 @@ def audit(result, stage, stacks=False):
         raise ValueError(f'Unexpected PMU stage/stack mode: {stage}, stacks={stacks}')
     folder = result / ('pmu-' + stage)
     text = (folder / 'sources.txt').read_text(encoding='utf-8-sig')
-    pairs = re.findall(r'(?m)^\s*(\d+)\s+(CycleCount|InstructionRetired)\s+', text)
-    sources = {name: int(source) for source, name in pairs}
-    if len(pairs) != 2 or len(sources) != 2 or len(set(sources.values())) != 2:
+    all_pairs = re.findall(r'(?m)^\s*(\d+)\s+(\w+)\s+\d+\s+\d+\s+\d+\s*$', text)
+    sources = {name: int(source) for source, name in all_pairs}
+    if not {'CycleCount', 'InstructionRetired'} <= sources.keys() or sources['CycleCount'] == sources['InstructionRetired']:
         raise ValueError('The DUT did not report both distinct counter source IDs')
     if stage == 'lookup-canary':
         before, during = [(folder / f'sessions-{when}.txt').read_text(encoding='utf-8-sig').strip()
                           for when in ('before', 'during')]
         active = re.findall(r'\b(\w+)\((\d+)\)', during)
+        base_sources = {k: sources[k] for k in ('CycleCount', 'InstructionRetired')}
         if (before != 'No PMC profile sources are being used.' or during.count('Logger Id') != 1
-                or len(active) != 2 or {n: int(i) for n, i in active} != sources):
+                or len(active) != 2 or {n: int(i) for n, i in active} != base_sources):
             raise ValueError('Exclusive lookup calibration counter sources not verified')
     if stage in CANARY_STAGES:
         windows = read(folder / 'blocks.csv')

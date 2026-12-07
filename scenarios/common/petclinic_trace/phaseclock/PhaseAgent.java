@@ -102,6 +102,10 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
             recording.setDumpOnExit(true);
             recording.start();
             if (role.equals("fork") && Boolean.getBoolean("hobl.attribution")) PhaseHook.enableCodeMap(dir);
+            String pinCore = System.getProperty("hobl.pinCore", "").trim();
+            if (role.equals("package") && !pinCore.isEmpty()) {
+                PhaseHook.pinWindowsCore(Integer.parseInt(pinCore), dir.resolve("pin-core.txt"));
+            }
         }
         if (!Set.of("package", "test", "fork").contains(role)) throw new IllegalArgumentException("Invalid role");
         PhaseHook.init(role);

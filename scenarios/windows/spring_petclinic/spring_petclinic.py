@@ -26,6 +26,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'hibernate_pmu', '0')
     Params.setDefault(module, 'hibernate_attribution', '0')
     Params.setDefault(module, 'pmu_mode', '')
+    Params.setDefault(module, 'pmc_profile', 'default')
+    Params.setDefault(module, 'pin_core', '')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'lookup_control', '0')
 
@@ -41,6 +43,14 @@ class SpringPetClinic(core.app_scenario.Scenario):
         pmu = Params.get(self.module, 'hibernate_pmu')
         mode = Params.get(self.module, 'pmu_mode')
         self.validated_pmu = mode == 'validated'
+        self.pmc_profile = Params.get(self.module, 'pmc_profile') or 'default'
+        if self.pmc_profile not in ('default', 'cpi'):
+            raise ValueError('pmc_profile must be default or cpi')
+        pin_core = Params.get(self.module, 'pin_core').strip()
+        if pin_core:
+            if not pin_core.isdigit() or not (0 <= int(pin_core) < 64):
+                raise ValueError('pin_core must be an integer in 0..63')
+        self.pin_core = pin_core
         attrib = Params.get(self.module, 'hibernate_attribution')
         self.attribution = attrib == '1'
         lookup = Params.get(self.module, 'lookup_control')
@@ -76,6 +86,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return
         if attrib not in ('0', '1') or (self.attribution and not self.validated_pmu):
             raise ValueError('hibernate_attribution requires pmu_mode=validated')
+        if (self.pmc_profile != 'default' or self.pin_core) and not self.validated_pmu:
+            raise ValueError('pmc_profile and pin_core require pmu_mode=validated')
         if mode not in ('', 'validated') or (self.validated_pmu and (
                 not self.paired or focus != '1' or pmu != '1' or self.loops != '1'
                 or Params.get('global', 'iterations') != '1' or 'power_mode' not in self.tools.split()
@@ -106,10 +118,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
                          self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
             if self.validated_pmu:
+                wprp_name = 'petclinic_arm64_pmc_cpi.wprp' if self.pmc_profile == 'cpi' else 'petclinic_arm64_pmc.wprp'
                 for path in (source / 'PmuCanary.cs', source / 'capture-pmu.ps1',
-                             Path('providers', 'petclinic_arm64_pmc.wprp')):
+                             Path('providers', wprp_name)):
                     self._upload(str(path), self.dut_exec_path, check_modified=False)
-                self.pmu_capture = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive[0]}'
+                self.pmu_capture = f'"{self.dut_exec_path}\\capture-pmu.ps1" -workspaceDrive {drive[0]} -PmcProfile {self.pmc_profile}'
                 if self.attribution:
                     self._upload(str(source / 'build-jitmap.ps1'), self.dut_exec_path, check_modified=False)
                     self.paired_args += ' -Attribution'
@@ -186,6 +199,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
                            fail_on_exception=False, timeout=3600)
                 phase = 'petclinic'
                 extra = ' -Attribution' if self.attribution else ''
+                if self.pin_core:
+                    extra += f' -PinCore {self.pin_core}'
                 self._call(['pwsh', f'{self.pmu_capture} -Stage petclinic{extra}'], fail_on_exception=False, timeout=3600)
                 self.pmu_captured = True
             except Exception as exc:

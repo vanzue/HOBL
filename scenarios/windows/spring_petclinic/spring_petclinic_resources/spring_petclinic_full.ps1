@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('Prep','Run')][string]$Mode,
     [switch]$HibernateProbe,
     [switch]$ValidatedPmu,
-    [switch]$Attribution
+    [switch]$Attribution,
+    [ValidatePattern('^$|^\d+$')][string]$PinCore = ''
 )
 $ErrorActionPreference = 'Stop'
 $round = $null
@@ -115,6 +116,9 @@ foreach ($phase in 'package','test') {
     if ($phase -eq 'package') { $argsMaven += '-DskipTests' }
     $argsMaven += $phase
     $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
+    if ($PinCore -and $phase -eq 'package') {
+        $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore"
+    }
     if ($HibernateProbe -and $phase -eq 'test') { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.hibernateProbe=true' }
     if ($Attribution -and $phase -eq 'test') {
         $env:JAVA_TOOL_OPTIONS += ' --enable-native-access=ALL-UNNAMED ' + ((Get-Content -LiteralPath "$tools\attribution.options") -join ' ')
@@ -123,6 +127,13 @@ foreach ($phase in 'package','test') {
     $duration = Measure-Command { & .\mvnw.cmd @argsMaven *> "$round\$phase.log" }
     $finish = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Assert-Exit "Offline $phase (see $round\$phase.log)"
+    if ($PinCore -and $phase -eq 'package') {
+        $pinFile = Join-Path $probe 'pin-core.txt'
+        if (!(Test-Path -LiteralPath $pinFile -PathType Leaf) -or
+            !(Select-String -Quiet -LiteralPath $pinFile -Pattern "^requested_core=$PinCore$")) {
+            throw " ERROR - Expected calling-thread pin evidence for core $PinCore in $pinFile"
+        }
+    }
     $times[$phase] = $duration.TotalSeconds
     $clocks += "$phase,$begin,$finish,$($duration.Ticks * 100)"
 }

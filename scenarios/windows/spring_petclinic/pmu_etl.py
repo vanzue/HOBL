@@ -32,15 +32,18 @@ class Record(C.Structure):  # EVENT_RECORD, 64-bit consumer (ARM64 or x64 contro
                 ('logger', U16), ('ext_count', U16), ('length', U16), ('ext', PTR), ('data', PTR), ('context', PTR)]
 
 
-def snapshots(r):
-    pair = None
+def snapshots(r, expected_count=None):
+    vals = None
     for i in range(r.ext_count):
         _, kind, _, size, addr = struct.unpack('<4HQ', C.string_at(r.ext + 16 * i, 16))
         if kind == 8:  # EVENT_HEADER_EXT_TYPE_PMC_COUNTERS
-            if size != 16 or pair is not None or not addr:
-                raise ValueError('Expected exactly two 64-bit PMC slots')
-            pair = struct.unpack('<2Q', C.string_at(addr, size))
-    return pair
+            if vals is not None or not addr or size < 16 or size % 8 != 0:
+                raise ValueError(f'Unexpected PMC snapshot layout: size={size}')
+            n = size // 8
+            if expected_count is not None and n != expected_count:
+                raise ValueError(f'Expected {expected_count} 64-bit PMC slots, got {n}')
+            vals = struct.unpack(f'<{n}Q', C.string_at(addr, size))
+    return vals
 
 
 def playback(path, raw, consume):
@@ -103,9 +106,11 @@ class Trace:
                     data = C.string_at(r.data, r.length)
                     n, = struct.unpack_from('<I', data)
                     names = data[4:].decode('utf-16-le').split('\0')
-                    if self.names or n != 2 or names[-1] or set(names[:-1]) != {'InstructionRetired', 'CycleCount'}:
+                    parsed = names[:-1]
+                    if (self.names or n < 2 or names[-1] or len(parsed) != n
+                            or len(set(parsed)) != n or not {'InstructionRetired', 'CycleCount'} <= set(parsed)):
                         raise ValueError(f'Unexpected/repeated ETL PMC configuration: {names}')
-                    self.names = names[:-1]
+                    self.names = parsed
                 elif raw and provider == PERF and op == 49:
                     data = C.string_at(r.data, r.length)
                     cpu, n = struct.unpack_from('<II', data)
@@ -128,7 +133,7 @@ class Trace:
                     prior = running.get(cpu)
                     target_in = new in tids and owned.get(new) == pid
                     target_out = prev in tids and (owned.get(prev) == pid or (prior and prior[2] == prev))
-                    pair = snapshots(r) if target_in or target_out else None
+                    pair = snapshots(r, len(self.names) if self.names else None) if target_in or target_out else None
                     if prior:
                         a, expected, target, left = prior
                         if prev != expected:

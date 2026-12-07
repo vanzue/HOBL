@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="Kernel" Name="NT Kernel Logger"/>
+    <SystemProvider Id="Switches">
+      <Keywords><Keyword Value="ProcessThread"/><Keyword Value="CSwitch"/></Keywords>
+    </SystemProvider>
+    <HardwareCounter Id="ArmCounters" Strict="true">
+      <Counters>
+        <Counter Value="InstructionRetired"/>
+        <Counter Value="CycleCount"/>
+        <Counter Value="BranchMisprediction"/>
+        <Counter Value="ICacheRefill"/>
+        <Counter Value="DCacheRefill"/>
+        <Counter Value="L2DCacheRefill"/>
+      </Counters>
+      <Events><Event Value="CSwitch"/></Events>
+    </HardwareCounter>
+    <Profile Id="Trace.Verbose.File" Name="Trace" Description="ARM64 instruction, cycle, branch, and cache refill snapshots at context switches" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors><SystemCollectorId Value="Kernel"><SystemProviderId Value="Switches"/><HardwareCounterId Value="ArmCounters"/></SystemCollectorId></Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

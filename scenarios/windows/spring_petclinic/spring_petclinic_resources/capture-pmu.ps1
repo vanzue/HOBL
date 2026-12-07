@@ -2,16 +2,22 @@
 param(
     [Parameter(Mandatory)][ValidateSet('canary','lookup-canary','petclinic')][string]$Stage,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
-    [switch]$Attribution
+    [switch]$Attribution,
+    [ValidateSet('default','cpi')][string]$PmcProfile = 'default',
+    [ValidatePattern('^$|^\d+$')][string]$PinCore = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($Stage -ne 'petclinic' -and $Attribution) {
     throw " ERROR - Attribution is a PetClinic fork option, not a canary profile."
 }
+if ($Stage -ne 'petclinic' -and $PinCore) {
+    throw " ERROR - PinCore is a PetClinic package option, not a canary option."
+}
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
 New-Item -ItemType Directory -Path $out | Out-Null
 $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
-$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'petclinic_arm64_pmc.wprp')).FullName
+$wprpName = if ($PmcProfile -eq 'cpi') { 'petclinic_arm64_pmc_cpi.wprp' } else { 'petclinic_arm64_pmc.wprp' }
+$profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $wprpName)).FullName
 $instance = "HOBL-PetClinic-$Stage-$([guid]::NewGuid())"
 function Invoke-Wpr([string[]]$Arguments, [string]$Log) {
     Add-Content -LiteralPath "$out\commands.txt" -Value ("$wpr " + ($Arguments -join ' '))
@@ -40,6 +46,7 @@ try {
     } else {
         $extra = @()
         if ($Attribution) { $extra += '-Attribution' }
+        if ($PinCore) { $extra += @('-PinCore', $PinCore) }
         & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot\spring_petclinic_full.ps1" `
             -workspaceDrive $workspaceDrive -Mode Run -HibernateProbe -ValidatedPmu @extra
         if ($LASTEXITCODE) { throw " ERROR - Paired PetClinic failed (exit $LASTEXITCODE)" }
