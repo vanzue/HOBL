@@ -23,6 +23,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
     Params.setDefault(module, 'clean_baseline', '0')
+    Params.setDefault(module, 'core_freq_sweep', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
     Params.setDefault(module, 'hibernate_attribution', '0')
@@ -47,6 +48,17 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if clean_bl not in ('0', '1'):
             raise ValueError('clean_baseline must be 0 or 1')
         self.clean_baseline = clean_bl == '1'
+        cfs = Params.get(self.module, 'core_freq_sweep')
+        if cfs not in ('0', '1'):
+            raise ValueError('core_freq_sweep must be 0 or 1')
+        self.core_freq_sweep = cfs == '1'
+        if self.core_freq_sweep:
+            source = Path('scenarios', 'windows', self.module, self.resources)
+            for name in ('core_freq_kernels.asm', 'core_freq_sweep.c', 'core_freq_sweep.ps1'):
+                self._upload(str(source / name), self.dut_exec_path, check_modified=False)
+            self.core_freq_runner = f'{self.dut_exec_path}\\core_freq_sweep.ps1'
+            core.app_scenario.Scenario.setUp(self)
+            return
         focus = Params.get(self.module, 'hibernate_probe')
         pmu = Params.get(self.module, 'hibernate_pmu')
         mode = Params.get(self.module, 'pmu_mode')
@@ -228,6 +240,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if getattr(self, 'core_freq_sweep', False):
+            self._call(['pwsh', f'"{self.core_freq_runner}"'], fail_on_exception=False, timeout=600)
+            return
         if self.lookup:
             from .pmu_audit import audit
             try:
