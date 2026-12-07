@@ -60,6 +60,31 @@ public final class PhaseAgent implements ClassFileTransformer, Opcodes {
         }
     }
     public static void premain(String role, Instrumentation inst) throws Exception {
+        if (role.startsWith("pinonly:")) {
+            String phase = role.substring(8);
+            if (!Set.of("package", "test").contains(phase)) throw new IllegalArgumentException(phase);
+            String cmd = System.getProperty("sun.java.command", "");
+            String actualRole;
+            if (cmd.startsWith("org.codehaus.plexus.classworlds.launcher.Launcher ")) actualRole = phase;
+            else if (phase.equals("test") && (cmd.contains("surefirebooter-") ||
+                     cmd.startsWith("org.apache.maven.surefire.booter.ForkedBooter "))) actualRole = "fork";
+            else return;
+            String pinCore = System.getProperty("hobl.pinCore", "").trim();
+            String pinScope = System.getProperty("hobl.pinScope", "package").trim();
+            boolean shouldPin = !pinCore.isEmpty() && (
+                ("package".equals(pinScope) && actualRole.equals("package")) ||
+                ("test".equals(pinScope) && (actualRole.equals("test") || actualRole.equals("fork"))) ||
+                ("all".equals(pinScope) && (actualRole.equals("package") || actualRole.equals("test") || actualRole.equals("fork")))
+            );
+            if (shouldPin) {
+                var dir = java.nio.file.Path.of(PhaseAgent.class.getProtectionDomain().getCodeSource()
+                        .getLocation().toURI()).getParent();
+                boolean exclusive = Boolean.getBoolean("hobl.pinExclusive");
+                String pinFileName = actualRole.equals("package") ? "pin-core.txt" : "pin-core-" + actualRole + ".txt";
+                PhaseHook.pinWindowsCore(Integer.parseInt(pinCore), exclusive, dir.resolve(pinFileName));
+            }
+            return;
+        }
         if (role.startsWith("full:")) {
             String phase = role.substring(5);
             if (!Set.of("package", "test").contains(phase)) throw new IllegalArgumentException(phase);

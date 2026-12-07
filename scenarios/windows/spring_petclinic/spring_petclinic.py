@@ -22,6 +22,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
+    Params.setDefault(module, 'clean_baseline', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
     Params.setDefault(module, 'hibernate_attribution', '0')
@@ -42,6 +43,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
         self.paired = Params.get(self.module, 'paired_trace') == '1'
+        clean_bl = Params.get(self.module, 'clean_baseline')
+        if clean_bl not in ('0', '1'):
+            raise ValueError('clean_baseline must be 0 or 1')
+        self.clean_baseline = clean_bl == '1'
         focus = Params.get(self.module, 'hibernate_probe')
         pmu = Params.get(self.module, 'hibernate_pmu')
         mode = Params.get(self.module, 'pmu_mode')
@@ -103,8 +108,40 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return
         if attrib not in ('0', '1') or (self.attribution and not self.validated_pmu):
             raise ValueError('hibernate_attribution requires pmu_mode=validated')
-        if (self.pmc_profile != 'default' or self.pin_core or self.pin_exclusive or self.pin_scope != 'package' or self.package_gc != 'default') and not self.validated_pmu:
-            raise ValueError('pmc_profile, pin_core, pin_exclusive, pin_scope, and package_gc require pmu_mode=validated')
+        if self.pmc_profile != 'default' and not self.validated_pmu:
+            raise ValueError('pmc_profile requires pmu_mode=validated')
+        if (self.pin_core or self.pin_exclusive or self.pin_scope != 'package' or self.package_gc != 'default') and not (self.validated_pmu or self.clean_baseline):
+            raise ValueError('pin_core, pin_exclusive, pin_scope, and package_gc require pmu_mode=validated or clean_baseline=1')
+        if self.clean_baseline:
+            if self.paired or focus != '0' or pmu != '0' or mode or self.attribution or self.lookup:
+                raise ValueError('clean_baseline=1 cannot be combined with paired_trace, hibernate_probe, hibernate_pmu, pmu_mode, attribution, or lookup_control')
+            if Params.getCalculated('trace_providers').strip():
+                raise ValueError('clean_baseline=1 requires no trace_providers (zero ETW/WPR)')
+            drive = Params.get(self.module, 'workspace_drive').upper()
+            if drive not in ('E', 'E:'):
+                raise ValueError('clean_baseline=1 requires workspace_drive=E (local ReFS)')
+            self.paired_runner = f'{self.dut_exec_path}\\spring_petclinic_full.ps1'
+            self.paired_args = f'-workspaceDrive {drive[0]} -NoTrace'
+            if self.pin_core:
+                self.paired_args += f' -PinCore {self.pin_core}'
+            if self.pin_exclusive:
+                self.paired_args += ' -PinExclusive'
+            if self.pin_scope != 'package':
+                self.paired_args += f' -PinScope {self.pin_scope}'
+            if self.package_gc != 'default':
+                self.paired_args += f' -PackageGc {self.package_gc}'
+            source = Path('scenarios', 'windows', self.module, self.resources)
+            for name in ('spring_petclinic_full.ps1', 'paired-jdk.ps1'):
+                self._upload(str(source / name), self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'paired-jdk.json'),
+                         self.dut_exec_path, check_modified=False)
+            self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
+            self._call(['pwsh', f'"{self.paired_runner}" -workspaceDrive {drive[0]} -Mode Prep'],
+                       fail_on_exception=False, timeout=3600)
+            core.app_scenario.Scenario.setUp(self)
+            if getattr(self, 'trace_started', False):
+                raise RuntimeError('Unexpected framework trace in clean_baseline mode')
+            return
         if mode not in ('', 'validated') or (self.validated_pmu and (
                 not self.paired or focus != '1' or pmu != '1' or self.loops != '1'
                 or Params.get('global', 'iterations') != '1' or 'power_mode' not in self.tools.split()
@@ -234,7 +271,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            if self.paired:
+            if self.paired or self.clean_baseline:
                 self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Run'],
                            fail_on_exception=False, timeout=3600)
                 continue

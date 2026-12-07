@@ -5,6 +5,7 @@ param(
     [switch]$HibernateProbe,
     [switch]$ValidatedPmu,
     [switch]$Attribution,
+    [switch]$NoTrace,
     [ValidatePattern('^$|^\d+$')][string]$PinCore = '',
     [switch]$PinExclusive,
     [ValidateSet('package','test','all')][string]$PinScope = 'package',
@@ -107,8 +108,12 @@ $tools = Join-Path $PSScriptRoot 'phaseclock'
 $java = "$jdk\bin\java.exe"
 & .\mvnw.cmd -o $repoArg clean *> "$round\clean.log"
 Assert-Exit 'Offline clean'
-& $java "$tools\BuildPhaseBundle.java" $tools $repo $probe
-Assert-Exit 'Building phase agent'
+if (-not $NoTrace -or $PinCore) {
+    & $java "$tools\BuildPhaseBundle.java" $tools $repo $probe
+    Assert-Exit 'Building phase agent'
+} else {
+    New-Item -ItemType Directory -Force $probe | Out-Null
+}
 if ($Attribution) { Copy-Item -LiteralPath "$root\jit-tools\hobl_jitmap.dll" -Destination $probe }
 $stock = $env:JAVA_TOOL_OPTIONS
 $times = [ordered]@{}
@@ -118,11 +123,19 @@ foreach ($phase in 'package','test') {
     if ($Attribution -and $phase -eq 'test') { $argsMaven += '-Dsurefire.runOrder=alphabetical' }
     if ($phase -eq 'package') { $argsMaven += '-DskipTests' }
     $argsMaven += $phase
-    $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
     $pinThisPhase = [bool]$PinCore -and ($PinScope -eq 'all' -or $PinScope -eq $phase)
-    if ($pinThisPhase) {
-        $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore -Dhobl.pinScope=$PinScope"
-        if ($PinExclusive) { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.pinExclusive=true' }
+    if ($NoTrace) {
+        $env:JAVA_TOOL_OPTIONS = $stock
+        if ($pinThisPhase) {
+            $env:JAVA_TOOL_OPTIONS += " `"-javaagent:$probe\phase-agent.jar=pinonly:$phase`" --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore -Dhobl.pinScope=$PinScope"
+            if ($PinExclusive) { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.pinExclusive=true' }
+        }
+    } else {
+        $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
+        if ($pinThisPhase) {
+            $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore -Dhobl.pinScope=$PinScope"
+            if ($PinExclusive) { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.pinExclusive=true' }
+        }
     }
     if ($phase -eq 'package' -and $PackageGc -eq 'epsilon') {
         $env:JAVA_TOOL_OPTIONS += ' -XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC -Xms4g -Xmx8g'
@@ -156,14 +169,16 @@ foreach ($phase in 'package','test') {
 }
 $env:JAVA_TOOL_OPTIONS = $stock
 $clocks | Set-Content "$probe\commands.csv"
-foreach ($role in 'package','test','fork') {
-    $readArgs = @("$probe\$role.jfr", $role)
-    if ($HibernateProbe -and $role -eq 'fork') {
-        $readArgs += $(if ($ValidatedPmu) { '--windows-pmu' } else { '--hibernate' })
-        if ($Attribution) { $readArgs += '--attribution' }
+if (-not $NoTrace) {
+    foreach ($role in 'package','test','fork') {
+        $readArgs = @("$probe\$role.jfr", $role)
+        if ($HibernateProbe -and $role -eq 'fork') {
+            $readArgs += $(if ($ValidatedPmu) { '--windows-pmu' } else { '--hibernate' })
+            if ($Attribution) { $readArgs += '--attribution' }
+        }
+        & $java -cp "$probe\classes" ReadPhases @readArgs > "$probe\$role-spans.tsv"
+        Assert-Exit "Validating $role JFR"
     }
-    & $java -cp "$probe\classes" ReadPhases @readArgs > "$probe\$role-spans.tsv"
-    Assert-Exit "Validating $role JFR"
 }
 $reports = @(Get-ChildItem "$src\target\surefire-reports\TEST-*.xml")
 if (!$reports.Count -or !(Select-String -Quiet -LiteralPath "$round\test.log" -Pattern 'Tests run: 56, Failures: 0, Errors: 0, Skipped: 2') -or
@@ -205,5 +220,12 @@ $total = $times.package + $times.test
 $metrics = @("scenario_runtime,$total", "build_time,$($times.package)", "test_time,$($times.test)")
 $metrics | Set-Content "$round\metrics.csv"
 $metrics | Set-Content "$data\spring_petclinic_results.csv"
+if ($NoTrace) {
+    $loopsCsv = Join-Path $data 'clean_baseline_loops.csv'
+    if (!(Test-Path -LiteralPath $loopsCsv)) {
+        'round,build_time,test_time,scenario_runtime' | Set-Content -LiteralPath $loopsCsv
+    }
+    "$(Split-Path -Leaf $round),$($times.package),$($times.test),$total" | Add-Content -LiteralPath $loopsCsv
+}
 Copy-Item -LiteralPath $round -Destination $data -Recurse
 Write-Host "Spring PetClinic metrics: build_time=$($times.package)s test_time=$($times.test)s scenario_runtime=${total}s"
