@@ -23,6 +23,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_trace', '0')
     Params.setDefault(module, 'clean_baseline', '0')
+    Params.setDefault(module, 'ppm_unpark', '0')
     Params.setDefault(module, 'core_freq_sweep', '0')
     Params.setDefault(module, 'hibernate_probe', '0')
     Params.setDefault(module, 'hibernate_pmu', '0')
@@ -48,6 +49,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if clean_bl not in ('0', '1'):
             raise ValueError('clean_baseline must be 0 or 1')
         self.clean_baseline = clean_bl == '1'
+        ppm_unpark = Params.get(self.module, 'ppm_unpark')
+        if ppm_unpark not in ('0', '1'):
+            raise ValueError('ppm_unpark must be 0 or 1')
+        self.ppm_unpark = ppm_unpark == '1'
+        if self.ppm_unpark and not self.clean_baseline:
+            raise ValueError('ppm_unpark=1 requires clean_baseline=1')
         cfs = Params.get(self.module, 'core_freq_sweep')
         if cfs not in ('0', '1'):
             raise ValueError('core_freq_sweep must be 0 or 1')
@@ -145,6 +152,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
             source = Path('scenarios', 'windows', self.module, self.resources)
             for name in ('spring_petclinic_full.ps1', 'paired-jdk.ps1'):
                 self._upload(str(source / name), self.dut_exec_path, check_modified=False)
+            if self.ppm_unpark:
+                self._upload(str(source / 'ppm_tune.ps1'), self.dut_exec_path, check_modified=False)
+                self.ppm_tuner = f'{self.dut_exec_path}\\ppm_tune.ps1'
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'paired-jdk.json'),
                          self.dut_exec_path, check_modified=False)
             self._upload(os.path.join('scenarios', 'common', 'petclinic_trace', 'phaseclock'), self.dut_exec_path)
@@ -284,14 +294,22 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 raise
             return
         start_time = datetime.now().astimezone().isoformat()
-        for i in range(int(self.loops)):
-            logging.info(f"Running loop {i + 1}")
-            if self.paired or self.clean_baseline:
-                self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Run'],
-                           fail_on_exception=False, timeout=3600)
-                continue
-            args = f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"
-            self._call(["pwsh", args], fail_on_exception=False, timeout=3600)
+        ppm_applied = False
+        try:
+            if getattr(self, 'ppm_unpark', False):
+                self._call(['pwsh', f'"{self.ppm_tuner}" -Action Apply'], fail_on_exception=True, timeout=120)
+                ppm_applied = True
+            for i in range(int(self.loops)):
+                logging.info(f"Running loop {i + 1}")
+                if self.paired or self.clean_baseline:
+                    self._call(['pwsh', f'"{self.paired_runner}" {self.paired_args} -Mode Run'],
+                               fail_on_exception=False, timeout=3600)
+                    continue
+                args = f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"
+                self._call(["pwsh", args], fail_on_exception=False, timeout=3600)
+        finally:
+            if ppm_applied:
+                self._call(['pwsh', f'"{self.ppm_tuner}" -Action Restore'], fail_on_exception=False, timeout=120)
 
 
     def tearDown(self):
