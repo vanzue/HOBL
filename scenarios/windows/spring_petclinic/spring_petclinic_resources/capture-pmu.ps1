@@ -4,14 +4,16 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
     [switch]$Attribution,
     [ValidateSet('default','cpi')][string]$PmcProfile = 'default',
-    [ValidatePattern('^$|^\d+$')][string]$PinCore = ''
+    [ValidatePattern('^$|^\d+$')][string]$PinCore = '',
+    [switch]$PinExclusive,
+    [ValidateSet('default','epsilon','serial')][string]$PackageGc = 'default'
 )
 $ErrorActionPreference = 'Stop'
 if ($Stage -ne 'petclinic' -and $Attribution) {
     throw " ERROR - Attribution is a PetClinic fork option, not a canary profile."
 }
-if ($Stage -ne 'petclinic' -and $PinCore) {
-    throw " ERROR - PinCore is a PetClinic package option, not a canary option."
+if ($Stage -ne 'petclinic' -and ($PinCore -or $PinExclusive -or $PackageGc -ne 'default')) {
+    throw " ERROR - PinCore, PinExclusive, and PackageGc are PetClinic package options, not canary options."
 }
 $out = Join-Path "$(Split-Path -Qualifier $PSScriptRoot)\hobl_data" "pmu-$Stage"
 New-Item -ItemType Directory -Path $out | Out-Null
@@ -47,6 +49,8 @@ try {
         $extra = @()
         if ($Attribution) { $extra += '-Attribution' }
         if ($PinCore) { $extra += @('-PinCore', $PinCore) }
+        if ($PinExclusive) { $extra += '-PinExclusive' }
+        if ($PackageGc -ne 'default') { $extra += @('-PackageGc', $PackageGc) }
         & (Get-Process -Id $PID).Path -NoProfile -File "$PSScriptRoot\spring_petclinic_full.ps1" `
             -workspaceDrive $workspaceDrive -Mode Run -HibernateProbe -ValidatedPmu @extra
         if ($LASTEXITCODE) { throw " ERROR - Paired PetClinic failed (exit $LASTEXITCODE)" }

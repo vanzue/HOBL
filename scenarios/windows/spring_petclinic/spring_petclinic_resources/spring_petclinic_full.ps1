@@ -5,7 +5,9 @@ param(
     [switch]$HibernateProbe,
     [switch]$ValidatedPmu,
     [switch]$Attribution,
-    [ValidatePattern('^$|^\d+$')][string]$PinCore = ''
+    [ValidatePattern('^$|^\d+$')][string]$PinCore = '',
+    [switch]$PinExclusive,
+    [ValidateSet('default','epsilon','serial')][string]$PackageGc = 'default'
 )
 $ErrorActionPreference = 'Stop'
 $round = $null
@@ -118,6 +120,12 @@ foreach ($phase in 'package','test') {
     $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
     if ($PinCore -and $phase -eq 'package') {
         $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore"
+        if ($PinExclusive) { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.pinExclusive=true' }
+    }
+    if ($phase -eq 'package' -and $PackageGc -eq 'epsilon') {
+        $env:JAVA_TOOL_OPTIONS += ' -XX:+UnlockExperimentalVMOptions -XX:+UseEpsilonGC -Xms4g -Xmx8g'
+    } elseif ($phase -eq 'package' -and $PackageGc -eq 'serial') {
+        $env:JAVA_TOOL_OPTIONS += ' -XX:+UseSerialGC -Xms4g -Xmx8g'
     }
     if ($HibernateProbe -and $phase -eq 'test') { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.hibernateProbe=true' }
     if ($Attribution -and $phase -eq 'test') {
@@ -132,6 +140,9 @@ foreach ($phase in 'package','test') {
         if (!(Test-Path -LiteralPath $pinFile -PathType Leaf) -or
             !(Select-String -Quiet -LiteralPath $pinFile -Pattern "^requested_core=$PinCore$")) {
             throw " ERROR - Expected calling-thread pin evidence for core $PinCore in $pinFile"
+        }
+        if ($PinExclusive -and !(Select-String -Quiet -LiteralPath $pinFile -Pattern '^exclusive=true$')) {
+            throw " ERROR - Expected exclusive pin evidence in $pinFile"
         }
     }
     $times[$phase] = $duration.TotalSeconds
