@@ -7,6 +7,7 @@ param(
     [switch]$Attribution,
     [ValidatePattern('^$|^\d+$')][string]$PinCore = '',
     [switch]$PinExclusive,
+    [ValidateSet('package','test','all')][string]$PinScope = 'package',
     [ValidateSet('default','epsilon','serial')][string]$PackageGc = 'default'
 )
 $ErrorActionPreference = 'Stop'
@@ -118,8 +119,9 @@ foreach ($phase in 'package','test') {
     if ($phase -eq 'package') { $argsMaven += '-DskipTests' }
     $argsMaven += $phase
     $env:JAVA_TOOL_OPTIONS = "$stock `"-javaagent:$probe\phase-agent.jar=full:$phase`""
-    if ($PinCore -and $phase -eq 'package') {
-        $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore"
+    $pinThisPhase = [bool]$PinCore -and ($PinScope -eq 'all' -or $PinScope -eq $phase)
+    if ($pinThisPhase) {
+        $env:JAVA_TOOL_OPTIONS += " --enable-native-access=ALL-UNNAMED -Dhobl.pinCore=$PinCore -Dhobl.pinScope=$PinScope"
         if ($PinExclusive) { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.pinExclusive=true' }
     }
     if ($phase -eq 'package' -and $PackageGc -eq 'epsilon') {
@@ -129,20 +131,24 @@ foreach ($phase in 'package','test') {
     }
     if ($HibernateProbe -and $phase -eq 'test') { $env:JAVA_TOOL_OPTIONS += ' -Dhobl.hibernateProbe=true' }
     if ($Attribution -and $phase -eq 'test') {
-        $env:JAVA_TOOL_OPTIONS += ' --enable-native-access=ALL-UNNAMED ' + ((Get-Content -LiteralPath "$tools\attribution.options") -join ' ')
+        $nativeFlag = if ($pinThisPhase) { '' } else { ' --enable-native-access=ALL-UNNAMED' }
+        $env:JAVA_TOOL_OPTIONS += "$nativeFlag " + ((Get-Content -LiteralPath "$tools\attribution.options") -join ' ')
     }
     $begin = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $duration = Measure-Command { & .\mvnw.cmd @argsMaven *> "$round\$phase.log" }
     $finish = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     Assert-Exit "Offline $phase (see $round\$phase.log)"
-    if ($PinCore -and $phase -eq 'package') {
-        $pinFile = Join-Path $probe 'pin-core.txt'
-        if (!(Test-Path -LiteralPath $pinFile -PathType Leaf) -or
-            !(Select-String -Quiet -LiteralPath $pinFile -Pattern "^requested_core=$PinCore$")) {
-            throw " ERROR - Expected calling-thread pin evidence for core $PinCore in $pinFile"
-        }
-        if ($PinExclusive -and !(Select-String -Quiet -LiteralPath $pinFile -Pattern '^exclusive=true$')) {
-            throw " ERROR - Expected exclusive pin evidence in $pinFile"
+    if ($pinThisPhase) {
+        $pinFiles = if ($phase -eq 'package') { @('pin-core.txt') } else { @('pin-core-test.txt', 'pin-core-fork.txt') }
+        foreach ($pf in $pinFiles) {
+            $pinFile = Join-Path $probe $pf
+            if (!(Test-Path -LiteralPath $pinFile -PathType Leaf) -or
+                !(Select-String -Quiet -LiteralPath $pinFile -Pattern "^requested_core=$PinCore$")) {
+                throw " ERROR - Expected calling-thread pin evidence for core $PinCore in $pinFile"
+            }
+            if ($PinExclusive -and !(Select-String -Quiet -LiteralPath $pinFile -Pattern '^exclusive=true$')) {
+                throw " ERROR - Expected exclusive pin evidence in $pinFile"
+            }
         }
     }
     $times[$phase] = $duration.TotalSeconds

@@ -29,6 +29,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'pmc_profile', 'default')
     Params.setDefault(module, 'pin_core', '')
     Params.setDefault(module, 'pin_exclusive', '0')
+    Params.setDefault(module, 'pin_scope', 'package')
     Params.setDefault(module, 'package_gc', 'default')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'lookup_control', '0')
@@ -59,6 +60,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.pin_exclusive = pin_exclusive == '1'
         if self.pin_exclusive and not self.pin_core:
             raise ValueError('pin_exclusive requires pin_core')
+        self.pin_scope = (Params.get(self.module, 'pin_scope') or 'package').strip()
+        if self.pin_scope not in ('package', 'test', 'all'):
+            raise ValueError('pin_scope must be package, test, or all')
+        if self.pin_scope != 'package' and not self.pin_core:
+            raise ValueError('pin_scope requires pin_core')
         self.package_gc = (Params.get(self.module, 'package_gc') or 'default').strip()
         if self.package_gc not in ('default', 'epsilon', 'serial'):
             raise ValueError('package_gc must be default, epsilon, or serial')
@@ -97,8 +103,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return
         if attrib not in ('0', '1') or (self.attribution and not self.validated_pmu):
             raise ValueError('hibernate_attribution requires pmu_mode=validated')
-        if (self.pmc_profile != 'default' or self.pin_core or self.pin_exclusive or self.package_gc != 'default') and not self.validated_pmu:
-            raise ValueError('pmc_profile, pin_core, pin_exclusive, and package_gc require pmu_mode=validated')
+        if (self.pmc_profile != 'default' or self.pin_core or self.pin_exclusive or self.pin_scope != 'package' or self.package_gc != 'default') and not self.validated_pmu:
+            raise ValueError('pmc_profile, pin_core, pin_exclusive, pin_scope, and package_gc require pmu_mode=validated')
         if mode not in ('', 'validated') or (self.validated_pmu and (
                 not self.paired or focus != '1' or pmu != '1' or self.loops != '1'
                 or Params.get('global', 'iterations') != '1' or 'power_mode' not in self.tools.split()
@@ -214,6 +220,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     extra += f' -PinCore {self.pin_core}'
                 if self.pin_exclusive:
                     extra += ' -PinExclusive'
+                if self.pin_scope != 'package':
+                    extra += f' -PinScope {self.pin_scope}'
                 if self.package_gc != 'default':
                     extra += f' -PackageGc {self.package_gc}'
                 self._call(['pwsh', f'{self.pmu_capture} -Stage petclinic{extra}'], fail_on_exception=False, timeout=3600)
