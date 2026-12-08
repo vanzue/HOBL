@@ -22,6 +22,20 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'workspace_drive', 'E')
     Params.setDefault(module, 'defender_exclude', 'false')
+    Params.setDefault(module, 'cpu_affinity', '')
+
+
+    def _parse_cpu_affinity(self, raw):
+        val = str(raw).strip()
+        if not val or val.lower() in ('0', 'none', 'false', 'off'):
+            return None
+        try:
+            mask = int(val, 0)
+        except ValueError:
+            raise ValueError(f"cpu_affinity must be a positive integer or hex mask (e.g. 0xF8000), got '{raw}'")
+        if mask <= 0:
+            raise ValueError(f"cpu_affinity must be > 0, got '{raw}'")
+        return mask
 
 
     def _parse_defender_exclude(self, raw):
@@ -61,6 +75,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
         prep_suffix = f'{self.prep_version}-volume-{drive}'
 
         self.defender_exclude_mode = self._parse_defender_exclude(Params.get(self.module, 'defender_exclude'))
+        self.cpu_affinity_mask = self._parse_cpu_affinity(Params.get(self.module, 'cpu_affinity'))
+        if self.cpu_affinity_mask is not None:
+            logging.info("cpu_affinity: will pin workload process tree to mask 0x%X", self.cpu_affinity_mask)
         self._defender_exclude_applied = False
         self._defender_script = f"{self.dut_exec_path}\\defender_exclude.ps1"
 
@@ -113,7 +130,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
+            if self.cpu_affinity_mask is not None:
+                mask_hex = f"0x{self.cpu_affinity_mask:X}"
+                cmd = (
+                    f"-NoProfile -Command \""
+                    f"[System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = [IntPtr]{mask_hex}; "
+                    f"Write-Host ('cpu_affinity: applied mask 0x{{0:X}}' -f ([System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64())); "
+                    f"& '{self.target}\\{self.module}_run.ps1' -startTime '{start_time}'{self.drive_arg}; "
+                    f"exit $LASTEXITCODE\""
+                )
+                self._call(["pwsh", cmd], fail_on_exception=False)
+            else:
+                self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
 
 
     def tearDown(self):
