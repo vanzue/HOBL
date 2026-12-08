@@ -20,13 +20,17 @@ class Tool(Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'cp_min_cores', '100', desc="Core parking min cores % for Class 0 and Class 1 (0-100).")
-    Params.setDefault(module, 'epp', '0', desc="Energy Performance Preference for Class 0 and Class 1 (0-100; 0=max performance).")
+    Params.setDefault(module, 'epp', '0', desc="Energy Performance Preference for Class 0/1/2 (0-100; 0=max performance).")
     Params.setDefault(module, 'sched_policy', '2', desc="Heterogeneous thread scheduling policy for normal and short threads (0-5; 2=prefer performant).")
+    Params.setDefault(module, 'min_state', '', desc="Optional minimum processor state % for PROCTHROTTLEMIN/1/2 (0-100; empty=unchanged).")
+    Params.setDefault(module, 'inc_threshold', '', desc="Optional perf increase threshold % for PERFINCTHRESHOLD/1 (0-100; empty=unchanged).")
 
     # Get parameters
     cp_min_cores = Params.get(module, 'cp_min_cores')
     epp = Params.get(module, 'epp')
     sched_policy = Params.get(module, 'sched_policy')
+    min_state = Params.get(module, 'min_state')
+    inc_threshold = Params.get(module, 'inc_threshold')
 
     _is_windows = False
     _applied = False
@@ -41,6 +45,12 @@ class Tool(Scenario):
             self.error_fail(f"{self.module}:{name}={val} out of range [{low}, {high}]")
         return val
 
+    def _parse_optional_int_param(self, name, raw, low, high):
+        s = str(raw).strip()
+        if not s:
+            return -1
+        return self._parse_int_param(name, s, low, high)
+
     def initCallback(self, scenario):
         self.scenario = scenario
         self._applied = False
@@ -52,6 +62,8 @@ class Tool(Scenario):
         self._cp_min_cores = self._parse_int_param('cp_min_cores', self.cp_min_cores, 0, 100)
         self._epp = self._parse_int_param('epp', self.epp, 0, 100)
         self._sched_policy = self._parse_int_param('sched_policy', self.sched_policy, 0, 5)
+        self._min_state = self._parse_optional_int_param('min_state', self.min_state, 0, 100)
+        self._inc_threshold = self._parse_optional_int_param('inc_threshold', self.inc_threshold, 0, 100)
 
         self._upload("utilities\\open_source\\ppm_tune.ps1", self.dut_exec_path, check_modified=False)
         self._script_path = f"{self.dut_exec_path}\\ppm_tune.ps1"
@@ -60,13 +72,14 @@ class Tool(Scenario):
         if not self._is_windows:
             return
         logging.info(
-            "ppm_tune: applying AC PPM settings (cp_min_cores=%d, epp=%d, sched_policy=%d)",
-            self._cp_min_cores, self._epp, self._sched_policy,
+            "ppm_tune: applying AC PPM settings (cp_min_cores=%d, epp=%d, sched_policy=%d, min_state=%d, inc_threshold=%d)",
+            self._cp_min_cores, self._epp, self._sched_policy, self._min_state, self._inc_threshold,
         )
         args = (
             f'-NoProfile -ExecutionPolicy Bypass -File "{self._script_path}" '
             f'-Action Apply -CpMinCores {self._cp_min_cores} '
-            f'-Epp {self._epp} -SchedPolicy {self._sched_policy}'
+            f'-Epp {self._epp} -SchedPolicy {self._sched_policy} '
+            f'-MinState {self._min_state} -IncThreshold {self._inc_threshold}'
         )
         self._call(["powershell.exe", args])
         self._applied = True
