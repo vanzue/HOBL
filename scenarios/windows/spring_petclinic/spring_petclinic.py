@@ -21,6 +21,31 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'workspace_drive', 'E')
+    Params.setDefault(module, 'defender_exclude', 'false')
+
+
+    def _parse_defender_exclude(self, raw):
+        val = str(raw).strip().lower()
+        if val in ('', '0', 'false', 'off', 'no', 'none'):
+            return None
+        if val in ('1', 'true', 'on', 'yes', 'path'):
+            return 'path'
+        if val == 'all':
+            return 'all'
+        raise ValueError("defender_exclude must be false, true/path, or all")
+
+
+    def _restore_defender_exclude(self):
+        if not getattr(self, '_defender_exclude_applied', False):
+            return
+        logging.info("defender_exclude: restoring Defender exclusions")
+        try:
+            self._call(
+                ["pwsh", f"-NoProfile -ExecutionPolicy Bypass -File \"{self._defender_script}\" -Action Restore"],
+                fail_on_exception=False,
+            )
+        finally:
+            self._defender_exclude_applied = False
 
 
     def setUp(self):
@@ -31,8 +56,13 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if not re.fullmatch(r'[A-Za-z]:?', drive):
             raise ValueError('workspace_drive must be a local drive letter, e.g. E')
         drive = drive[:1].upper()
+        self.workspace_drive = drive
         self.drive_arg = f' -workspaceDrive {drive}'
         prep_suffix = f'{self.prep_version}-volume-{drive}'
+
+        self.defender_exclude_mode = self._parse_defender_exclude(Params.get(self.module, 'defender_exclude'))
+        self._defender_exclude_applied = False
+        self._defender_script = f"{self.dut_exec_path}\\defender_exclude.ps1"
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -52,8 +82,31 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(prep_suffix)
 
-        # Call base class setUp() to dump config, call tool callbacks, and start measurment
-        core.app_scenario.Scenario.setUp(self)
+        if self.defender_exclude_mode:
+            logging.info(
+                "defender_exclude: uploading helper and applying exclusion (drive=%s, mode=%s)",
+                self.workspace_drive,
+                self.defender_exclude_mode,
+            )
+            self._upload(
+                f"scenarios\\windows\\{self.module}\\{self.resources}\\defender_exclude.ps1",
+                self.dut_exec_path,
+                check_modified=False,
+            )
+            self._defender_exclude_applied = True
+            try:
+                self._call([
+                    "pwsh",
+                    f"-NoProfile -ExecutionPolicy Bypass -File \"{self._defender_script}\" -Action Apply -WorkspaceDrive {self.workspace_drive} -Mode {self.defender_exclude_mode}",
+                ])
+                # Call base class setUp() to dump config, call tool callbacks, and start measurment
+                core.app_scenario.Scenario.setUp(self)
+            except Exception:
+                self._restore_defender_exclude()
+                raise
+        else:
+            # Call base class setUp() to dump config, call tool callbacks, and start measurment
+            core.app_scenario.Scenario.setUp(self)
 
 
     def runTest(self):
@@ -66,7 +119,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
     def tearDown(self):
         logging.info("Performing teardown.")
         # Call base class tearDown() to stop measurment, copy back data from DUT, and call tool callbacks
-        core.app_scenario.Scenario.tearDown(self)
+        try:
+            core.app_scenario.Scenario.tearDown(self)
+        finally:
+            self._restore_defender_exclude()
 
 
     def kill(self):
