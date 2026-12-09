@@ -26,6 +26,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'cpu_affinity', '')
     Params.setDefault(module, 'mvnw_fast', 'false')
     Params.setDefault(module, 'java_tool_options', '')
+    Params.setDefault(module, 'foreground', 'false')
 
 
     def _parse_bool(self, raw, name):
@@ -90,6 +91,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.cpu_affinity_mask = self._parse_cpu_affinity(Params.get(self.module, 'cpu_affinity'))
         self.mvnw_fast = self._parse_bool(Params.get(self.module, 'mvnw_fast'), 'mvnw_fast')
         self.mvnw_fast_arg = ' -mvnwFast' if self.mvnw_fast else ''
+        self.foreground = self._parse_bool(Params.get(self.module, 'foreground'), 'foreground')
+        self.foreground_arg = ' -foreground' if self.foreground else ''
         self.java_tool_options = str(Params.get(self.module, 'java_tool_options') or '').strip()
         if self.java_tool_options:
             if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
@@ -105,6 +108,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             logging.info("cpu_affinity: will pin workload process tree to mask 0x%X", self.cpu_affinity_mask)
         if self.mvnw_fast:
             logging.info("mvnw_fast: enabled pure-cmd cache-hit Maven wrapper fast path")
+        if self.foreground:
+            logging.info("foreground: enabled visible focused console window for Maven/Java (High QoS)")
         self._defender_exclude_applied = False
         self._defender_script = f"{self.dut_exec_path}\\defender_exclude.ps1"
 
@@ -126,7 +131,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(prep_suffix)
 
-        if self.mvnw_fast or self.java_tool_options:
+        if self.mvnw_fast or self.java_tool_options or self.foreground:
             logging.info("Uploading updated spring_petclinic_run.ps1 to %s", self.target)
             self._upload(
                 f"scenarios\\windows\\{self.module}\\{self.resources}\\spring_petclinic_run.ps1",
@@ -178,12 +183,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     f"-NoProfile -Command \""
                     f"[System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = [IntPtr]{mask_hex}; "
                     f"Write-Host ('cpu_affinity: applied mask 0x{{0:X}}' -f ([System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64())); "
-                    f"& '{self.target}\\{self.module}_run.ps1' -startTime '{start_time}'{self.drive_arg}{self.mvnw_fast_arg}{self.java_tool_options_cmd_arg}; "
+                    f"& '{self.target}\\{self.module}_run.ps1' -startTime '{start_time}'{self.drive_arg}{self.mvnw_fast_arg}{self.foreground_arg}{self.java_tool_options_cmd_arg}; "
                     f"exit $LASTEXITCODE\""
                 )
                 self._call(["pwsh", cmd], fail_on_exception=False)
             else:
-                self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}{self.mvnw_fast_arg}{self.java_tool_options_arg}"], fail_on_exception=False)
+                self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}{self.mvnw_fast_arg}{self.foreground_arg}{self.java_tool_options_arg}"], fail_on_exception=False)
 
 
     def tearDown(self):

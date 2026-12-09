@@ -6,6 +6,7 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
     [switch]$mvnwFast,
+    [switch]$foreground,
     [string]$javaToolOptions = "",
     [string]$javaToolOptionsB64 = ""
 )
@@ -137,6 +138,77 @@ if ($javaToolOptions -and $javaToolOptions.Trim()) {
     "Set JAVA_TOOL_OPTIONS to: $($env:JAVA_TOOL_OPTIONS)" | log
 }
 
+if ($foreground) {
+    if (-not ('HoblFgWindow' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class HoblFgWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static bool FocusWindow(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return false;
+        ShowWindow(hwnd, 9);
+        ShowWindow(hwnd, 5);
+        IntPtr fg = GetForegroundWindow();
+        uint fgPid = 0;
+        uint fgTid = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+        uint curTid = GetCurrentThreadId();
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
+        return GetForegroundWindow() == hwnd;
+    }
+}
+"@
+    }
+    "Foreground mode enabled: launching Maven phases in visible focused console window" | log
+}
+
+function Invoke-MavenPhase {
+    param(
+        [string]$MvnwPath,
+        [string[]]$MavenArgs,
+        [string]$OutLog,
+        [string]$PhaseName
+    )
+    if (-not $foreground) {
+        & $MvnwPath @MavenArgs *> $OutLog
+        return $LASTEXITCODE
+    }
+    $fullWrapper = (Resolve-Path -LiteralPath $MvnwPath).Path
+    $quotedArgs = ($MavenArgs | ForEach-Object {
+        if ($_ -match '\s') { "`"$_`"" } else { $_ }
+    }) -join ' '
+    $cmdLine = "/c call `"$fullWrapper`" $quotedArgs > `"$OutLog`" 2>&1"
+    $p = Start-Process -FilePath "cmd.exe" -ArgumentList $cmdLine -WorkingDirectory $workspace -WindowStyle Normal -PassThru
+    $focused = $false
+    $hwnd = [IntPtr]::Zero
+    for ($i = 0; $i -lt 50 -and -not $p.HasExited; $i++) {
+        $p.Refresh()
+        if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+            $hwnd = $p.MainWindowHandle
+            $focused = [HoblFgWindow]::FocusWindow($hwnd)
+            break
+        }
+        Start-Sleep -Milliseconds 10
+    }
+    $p.WaitForExit()
+    "-- Foreground [$PhaseName]: HWND=0x$($hwnd.ToInt64().ToString('X')) focused=$focused exit=$($p.ExitCode)" | log
+    return $p.ExitCode
+}
+
 try {
 # ============================================================================
 # Clean phase (not timed)
@@ -149,8 +221,8 @@ try {
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-& $mvnwCmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
-check($lastexitcode)
+$cleanExit = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs @("-Dmaven.repo.local=$repo", "clean") -OutLog $mavenCleanLog -PhaseName "clean"
+check($cleanExit)
 "-- spring_petclinic clean completed" | log
 
 # ============================================================================
@@ -163,10 +235,11 @@ Write-RunPhaseMarker "phase.run_build.start"
 $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuffix.ToLower()).log"
 "-- Maven build output: $mavenBuildLog" | log
 
+$buildExit = 0
 $buildDuration = Measure-Command {
-    & $mvnwCmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
+    $buildExit = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs @("-o", "-Dmaven.repo.local=$repo", "-DskipTests", "package") -OutLog $mavenBuildLog -PhaseName "build"
 }
-if ($LASTEXITCODE -ne 0) {
+if ($buildExit -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
@@ -184,10 +257,11 @@ Write-RunPhaseMarker "phase.run_test.start"
 $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
 "-- Maven test output: $mavenTestLog" | log
 
+$testExit = 0
 $testDuration = Measure-Command {
-    & $mvnwCmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
+    $testExit = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs @("-o", "-Dmaven.repo.local=$repo", "test") -OutLog $mavenTestLog -PhaseName "test"
 }
-if ($LASTEXITCODE -ne 0) {
+if ($testExit -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
