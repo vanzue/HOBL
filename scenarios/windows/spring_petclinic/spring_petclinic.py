@@ -5,6 +5,7 @@
 # Fast API building Workload
 ##
 
+import base64
 import logging
 import re
 import core.app_scenario
@@ -93,8 +94,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if self.java_tool_options:
             if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
                 raise ValueError(f"java_tool_options contains unsupported characters: '{self.java_tool_options}'")
-            self.java_tool_options_arg = f' -javaToolOptions "{self.java_tool_options}"'
-            self.java_tool_options_cmd_arg = f" -javaToolOptions '{self.java_tool_options}'"
+            b64 = base64.b64encode(self.java_tool_options.encode('utf-8')).decode('ascii')
+            self.java_tool_options_arg = f' -javaToolOptionsB64 {b64}'
+            self.java_tool_options_cmd_arg = f' -javaToolOptionsB64 {b64}'
             logging.info("java_tool_options: will set JAVA_TOOL_OPTIONS=%s", self.java_tool_options)
         else:
             self.java_tool_options_arg = ''

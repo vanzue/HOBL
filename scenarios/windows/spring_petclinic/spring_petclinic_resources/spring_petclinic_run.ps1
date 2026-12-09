@@ -6,7 +6,8 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
     [switch]$mvnwFast,
-    [string]$javaToolOptions = ""
+    [string]$javaToolOptions = "",
+    [string]$javaToolOptionsB64 = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -127,6 +128,9 @@ if ($mvnwFast) {
 
 $prevJavaToolOptions = $env:JAVA_TOOL_OPTIONS
 $setJavaToolOptions = $false
+if ($javaToolOptionsB64 -and $javaToolOptionsB64.Trim()) {
+    $javaToolOptions = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($javaToolOptionsB64.Trim()))
+}
 if ($javaToolOptions -and $javaToolOptions.Trim()) {
     $env:JAVA_TOOL_OPTIONS = $javaToolOptions.Trim()
     $setJavaToolOptions = $true
