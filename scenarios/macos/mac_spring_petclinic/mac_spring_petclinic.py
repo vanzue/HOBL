@@ -7,6 +7,7 @@
 
 import logging
 import os
+import re
 import core.app_scenario
 from core.parameters import Params
 import time
@@ -20,12 +21,18 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'java_tool_options', '')
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.java_tool_options = str(Params.get(self.module, 'java_tool_options') or '').strip()
+        if self.java_tool_options:
+            if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
+                raise ValueError(f"java_tool_options contains unsupported characters: '{self.java_tool_options}'")
+            logging.info("java_tool_options: will set JAVA_TOOL_OPTIONS=%s", self.java_tool_options)
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -56,7 +63,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False)
+            if self.java_tool_options:
+                self._call(
+                    ["zsh", f"-c \"export JAVA_TOOL_OPTIONS='{self.java_tool_options}'; zsh {self.target}/{self.module}_run.sh\""],
+                    fail_on_exception=False,
+                )
+            else:
+                self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False)
 
 
     def tearDown(self):
