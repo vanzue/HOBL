@@ -15,7 +15,7 @@ from datetime import datetime
 class SpringPetClinic(core.app_scenario.Scenario):
 
     module = __module__.split('.')[-1]
-    prep_version = "9"
+    prep_version = "10"
     resources = module + "_resources"
 
 

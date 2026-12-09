@@ -131,8 +131,10 @@ if (!(Test-Path -LiteralPath $workspace)) {
     check($LASTEXITCODE)
 }
 Set-Location -LiteralPath $workspace -ErrorAction Stop
-"-- Checking out a specific version of spring pet clinic to ensure consistent version" | log
-git checkout 6feeae0f13e0e258eedc99832416b42bb13779b1
+"-- Fetching latest commits and checking out pinned spring-petclinic version" | log
+git fetch origin
+check($LASTEXITCODE)
+git checkout -f 1a87d2987d2cb7bd4247859db286b068cad1c40c
 check($LASTEXITCODE)
 
 "-- Setting up Maven local repository" | log

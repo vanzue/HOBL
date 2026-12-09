@@ -83,12 +83,16 @@ log "-- Cloning repo"
 if [ -d "$BIN_DIR/spring-petclinic" ]; then
     log "✓ Spring Petclinic repo already exists"
     cd $BIN_DIR/spring-petclinic
-    git pull origin main 2>/dev/null || true
 else
     git clone https://github.com/spring-projects/spring-petclinic.git
     check_status "Git clone"
     cd $BIN_DIR/spring-petclinic
 fi
+log "-- Fetching latest commits and checking out pinned spring-petclinic version"
+git fetch origin
+check_status "Git fetch"
+git checkout -f 1a87d2987d2cb7bd4247859db286b068cad1c40c
+check_status "Git checkout"
 
 # Install Brew (or verify it exists at default location)
 log "-- Installing Brew"
