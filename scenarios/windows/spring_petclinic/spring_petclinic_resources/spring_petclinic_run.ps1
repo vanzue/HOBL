@@ -4,7 +4,8 @@
 param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
-    [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E'
+    [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
+    [switch]$mvnwFast
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -108,6 +109,22 @@ $Env:Path = "$javaHome\bin;" + $Env:Path
 
 Set-Location -LiteralPath $workspace -ErrorAction Stop
 
+$mvnwCmd = ".\mvnw.cmd"
+$fastWrapperCopy = $null
+if ($mvnwFast) {
+    $fastWrapperSrc = Join-Path $PSScriptRoot "mvnw_fast.cmd"
+    if (-not (Test-Path -LiteralPath $fastWrapperSrc)) {
+        " ERROR - Missing fast Maven wrapper at: $fastWrapperSrc" | log
+        Exit 1
+    }
+    $fastWrapperCopy = Join-Path $workspace "mvnw_fast.cmd"
+    Copy-Item -LiteralPath $fastWrapperSrc -Destination $fastWrapperCopy -Force
+    $mvnwCmd = ".\mvnw_fast.cmd"
+    $env:__MVNW_ARG0_NAME__ = "mvnw.cmd"
+    "Using fast Maven wrapper (pure-cmd cache-hit path): $fastWrapperCopy" | log
+}
+
+try {
 # ============================================================================
 # Clean phase (not timed)
 # ============================================================================
@@ -119,7 +136,7 @@ Set-Location -LiteralPath $workspace -ErrorAction Stop
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
+& $mvnwCmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
@@ -134,7 +151,7 @@ $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuff
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
+    & $mvnwCmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
@@ -155,11 +172,17 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
+    & $mvnwCmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
+}
+} finally {
+    if ($fastWrapperCopy -and (Test-Path -LiteralPath $fastWrapperCopy)) {
+        Remove-Item -LiteralPath $fastWrapperCopy -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item Env:__MVNW_ARG0_NAME__ -ErrorAction SilentlyContinue
 }
 Write-RunPhaseMarker "phase.run_test.end"
 Write-RunPhaseMarker "phase.run_results.start"
