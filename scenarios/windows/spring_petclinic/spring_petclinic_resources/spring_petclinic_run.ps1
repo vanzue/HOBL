@@ -5,7 +5,8 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
-    [switch]$mvnwFast
+    [switch]$mvnwFast,
+    [string]$javaToolOptions = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -124,6 +125,14 @@ if ($mvnwFast) {
     "Using fast Maven wrapper (pure-cmd cache-hit path): $fastWrapperCopy" | log
 }
 
+$prevJavaToolOptions = $env:JAVA_TOOL_OPTIONS
+$setJavaToolOptions = $false
+if ($javaToolOptions -and $javaToolOptions.Trim()) {
+    $env:JAVA_TOOL_OPTIONS = $javaToolOptions.Trim()
+    $setJavaToolOptions = $true
+    "Set JAVA_TOOL_OPTIONS to: $($env:JAVA_TOOL_OPTIONS)" | log
+}
+
 try {
 # ============================================================================
 # Clean phase (not timed)
@@ -183,6 +192,13 @@ if ($LASTEXITCODE -ne 0) {
         Remove-Item -LiteralPath $fastWrapperCopy -Force -ErrorAction SilentlyContinue
     }
     Remove-Item Env:__MVNW_ARG0_NAME__ -ErrorAction SilentlyContinue
+    if ($setJavaToolOptions) {
+        if ($null -ne $prevJavaToolOptions) {
+            $env:JAVA_TOOL_OPTIONS = $prevJavaToolOptions
+        } else {
+            Remove-Item Env:JAVA_TOOL_OPTIONS -ErrorAction SilentlyContinue
+        }
+    }
 }
 Write-RunPhaseMarker "phase.run_test.end"
 Write-RunPhaseMarker "phase.run_results.start"
