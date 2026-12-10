@@ -7,11 +7,34 @@ param(
     [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
     [switch]$mvnwFast,
     [switch]$foreground,
+    [switch]$inForegroundWindow,
     [string]$javaToolOptions = "",
     [string]$javaToolOptionsB64 = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
+
+if ($foreground -and -not $inForegroundWindow) {
+    $fgExitFile = "$scriptDrive\hobl_data\spring_petclinic_fg_exit.txt"
+    Set-Content -Path $fgExitFile -Value "1" -Encoding ascii
+    $childArgs = @("pwsh.exe", "-NoProfile", "-File", "`"$PSCommandPath`"", "-inForegroundWindow", "-foreground", "-workspaceDrive", $workspaceDrive, "-startTime", "`"$startTime`"")
+    if ($logFile) { $childArgs += @("-logFile", "`"$logFile`"") }
+    if ($mvnwFast) { $childArgs += "-mvnwFast" }
+    if ($javaToolOptionsB64) { $childArgs += @("-javaToolOptionsB64", $javaToolOptionsB64) }
+    elseif ($javaToolOptions) { $childArgs += @("-javaToolOptions", "`"$javaToolOptions`"") }
+    $p = Start-Process -FilePath "conhost.exe" -ArgumentList ($childArgs -join ' ') -WindowStyle Normal -PassThru -Wait
+    $innerExit = 1
+    if (Test-Path -LiteralPath $fgExitFile) {
+        $rawExit = (Get-Content -LiteralPath $fgExitFile -Raw).Trim()
+        if ($rawExit -match '^\d+$') { $innerExit = [int]$rawExit }
+        Remove-Item -LiteralPath $fgExitFile -Force -ErrorAction SilentlyContinue
+    }
+    $innerLog = if ($logFile) { $logFile } else { "$scriptDrive\hobl_data\spring_petclinic_run.log" }
+    $innerLogGlob = $innerLog -replace "\.log$", "_*.log"
+    $actualLog = Get-ChildItem -Path $innerLogGlob -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($actualLog) { Get-Content -LiteralPath $actualLog.FullName | ForEach-Object { Write-Host $_ } }
+    Exit $innerExit
+}
 
 if (-not (Test-Path "$scriptDrive\hobl_data")) {
     Write-Host " ERROR - Required directory not found: $scriptDrive\hobl_data" -ForegroundColor Red
@@ -138,6 +161,7 @@ if ($javaToolOptions -and $javaToolOptions.Trim()) {
     "Set JAVA_TOOL_OPTIONS to: $($env:JAVA_TOOL_OPTIONS)" | log
 }
 
+$consoleHwnd = [IntPtr]::Zero
 if ($foreground) {
     if (-not ('HoblFgWindow' -as [type])) {
         Add-Type -TypeDefinition @"
@@ -145,6 +169,7 @@ using System;
 using System.Runtime.InteropServices;
 
 public static class HoblFgWindow {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -173,7 +198,10 @@ public static class HoblFgWindow {
 }
 "@
     }
-    "Foreground mode enabled: launching Maven phases in visible focused console window" | log
+    $consoleHwnd = [HoblFgWindow]::GetConsoleWindow()
+    $focused = [HoblFgWindow]::FocusWindow($consoleHwnd)
+    $fgNow = [HoblFgWindow]::GetForegroundWindow()
+    "Foreground conhost window active: HWND=0x$($consoleHwnd.ToInt64().ToString('X')) focused=$focused fgNow=0x$($fgNow.ToInt64().ToString('X'))" | log
 }
 
 function Invoke-MavenPhase {
@@ -183,30 +211,11 @@ function Invoke-MavenPhase {
         [string]$OutLog,
         [string]$PhaseName
     )
-    if (-not $foreground) {
-        & $MvnwPath @MavenArgs *> $OutLog
-        return $LASTEXITCODE
+    if ($foreground -and $consoleHwnd -ne [IntPtr]::Zero) {
+        [void][HoblFgWindow]::FocusWindow($consoleHwnd)
     }
-    $fullWrapper = (Resolve-Path -LiteralPath $MvnwPath).Path
-    $quotedArgs = ($MavenArgs | ForEach-Object {
-        if ($_ -match '\s') { "`"$_`"" } else { $_ }
-    }) -join ' '
-    $cmdLine = "/c call `"$fullWrapper`" $quotedArgs > `"$OutLog`" 2>&1"
-    $p = Start-Process -FilePath "cmd.exe" -ArgumentList $cmdLine -WorkingDirectory $workspace -WindowStyle Normal -PassThru
-    $focused = $false
-    $hwnd = [IntPtr]::Zero
-    for ($i = 0; $i -lt 50 -and -not $p.HasExited; $i++) {
-        $p.Refresh()
-        if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
-            $hwnd = $p.MainWindowHandle
-            $focused = [HoblFgWindow]::FocusWindow($hwnd)
-            break
-        }
-        Start-Sleep -Milliseconds 10
-    }
-    $p.WaitForExit()
-    "-- Foreground [$PhaseName]: HWND=0x$($hwnd.ToInt64().ToString('X')) focused=$focused exit=$($p.ExitCode)" | log
-    return $p.ExitCode
+    & $MvnwPath @MavenArgs *> $OutLog
+    return $LASTEXITCODE
 }
 
 try {
@@ -327,5 +336,9 @@ $elapsedTime,$buildTime,$testTime,$scenarioRuntime
 Add-Content -Path $timeTraceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
+
+if ($inForegroundWindow) {
+    Set-Content -Path "$scriptDrive\hobl_data\spring_petclinic_fg_exit.txt" -Value "0" -Encoding ascii
+}
 
 Exit 0
