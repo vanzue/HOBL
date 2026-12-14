@@ -83,6 +83,9 @@ function Save-PetClinicICacheEvidence {
     param([string]$Arm, [string]$JavaHome, [string]$Options, [string]$OutputDir,
         [string]$BuildLog, [string]$TestLog, [double]$BuildSeconds, [double]$TestSeconds)
     $ErrorActionPreference = 'Stop'
+    if ($BuildSeconds -le 0 -or $TestSeconds -le 0) {
+        throw " ERROR - Invalid I-cache phase timings: package=$BuildSeconds test=$TestSeconds"
+    }
     $optionsLine = "Picked up JAVA_TOOL_OPTIONS: $Options"
     if (!(Select-String -LiteralPath $BuildLog -SimpleMatch $optionsLine -Quiet) -or
         @(Select-String -LiteralPath $TestLog -SimpleMatch $optionsLine).Count -lt 2) {

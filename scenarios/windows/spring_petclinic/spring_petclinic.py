@@ -37,6 +37,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return
         if self.icache_arm not in ('A', 'B', 'C', 'D'):
             raise ValueError('icache_arm must be A, B, C, D or empty')
+        self.foreground = True
         baseline = '-XX:TieredStopAtLevel=1 -XX:CICompilerCount=2 -XX:+UseSerialGC'
         if self.java_tool_options and self.java_tool_options.split() != baseline.split():
             raise ValueError(f'icache_arm requires empty java_tool_options or: {baseline}')
@@ -124,9 +125,9 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.mvnw_fast = self._parse_bool(Params.get(self.module, 'mvnw_fast'), 'mvnw_fast')
         self.mvnw_fast_arg = ' -mvnwFast' if self.mvnw_fast else ''
         self.foreground = self._parse_bool(Params.get(self.module, 'foreground'), 'foreground')
-        self.foreground_arg = ' -foreground' if self.foreground else ''
         self.java_tool_options = str(Params.get(self.module, 'java_tool_options') or '').strip()
         self._configure_icache()
+        self.foreground_arg = ' -foreground' if self.foreground else ''
         if self.java_tool_options:
             if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
                 raise ValueError(f"java_tool_options contains unsupported characters: '{self.java_tool_options}'")
@@ -143,7 +144,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if self.mvnw_fast:
             logging.info("mvnw_fast: enabled pure-cmd cache-hit Maven wrapper fast path")
         if self.foreground:
-            logging.info("foreground: enabled visible focused console window for Maven/Java (High QoS)")
+            logging.info("foreground: requiring a focused console throughout each Maven phase")
         self._defender_exclude_applied = False
         self._defender_script = f"{self.dut_exec_path}\\defender_exclude.ps1"
 

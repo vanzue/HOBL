@@ -25,7 +25,14 @@ on the original HOBL drive. macOS does not take this parameter.
 ### Windows ARM64 I-cache comparison
 
 Select one `spring_petclinic:icache_arm` per plan. Omit it for the normal workload.
-Use the same volume, foreground, wrapper, loop count and power settings for every arm.
+Use the same volume, wrapper, loop count and power settings for every arm.
+All four arms require a foreground console, even if the profile omits `foreground`
+or sets it to `false`. Other runs opt in with `spring_petclinic:foreground=true`.
+Use an unlocked interactive desktop. Before `clean`, `package` and `test`, the
+runner retries foreground acquisition outside the timer. A failed acquisition,
+monitor failure or focus switch during Maven fails the run rather than publishing
+a background measurement. Check `Foreground conhost:` in `hobl.log` for
+`focused=True` and `held=True` for each phase (`package` is logged as `build`).
 
 | Arm | JDK under the volume root | `BatchNMethodICacheFlushes` |
 |---|---|---|

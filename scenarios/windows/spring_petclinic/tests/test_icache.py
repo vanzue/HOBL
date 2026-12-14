@@ -41,6 +41,16 @@ class ICacheTests(unittest.TestCase):
         self.scenario.runTest()
         self.scenario._upload.assert_not_called()
         self.assertNotIn('-icacheArm', self.scenario._call.call_args.args[0][1])
+        self.assertNotIn('-foreground', self.scenario._call.call_args.args[0][1])
+
+    def test_all_arms_require_foreground_even_without_profile_opt_in(self):
+        self.scenario._check_remote_file_exists.return_value = True
+        for arm in 'ABCD':
+            with self.subTest(arm=arm):
+                self.values.update(icache_arm=arm, foreground='false')
+                self.scenario.setUp()
+                self.scenario.runTest()
+                self.assertIn('-foreground', self.scenario._call.call_args.args[0][1].split())
 
     def test_arm_selection_with_cached_prep_and_foreground(self):
         self.values.update(foreground='true', cpu_affinity='1')
