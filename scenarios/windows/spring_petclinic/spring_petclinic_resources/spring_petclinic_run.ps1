@@ -9,7 +9,8 @@ param(
     [switch]$foreground,
     [switch]$inForegroundWindow,
     [string]$javaToolOptions = "",
-    [string]$javaToolOptionsB64 = ""
+    [string]$javaToolOptionsB64 = "",
+    [ValidateSet('A','B','C','D')][string]$icacheArm
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -20,6 +21,7 @@ if ($foreground -and -not $inForegroundWindow) {
     $childArgs = @("pwsh.exe", "-NoProfile", "-File", "`"$PSCommandPath`"", "-inForegroundWindow", "-foreground", "-workspaceDrive", $workspaceDrive, "-startTime", "`"$startTime`"")
     if ($logFile) { $childArgs += @("-logFile", "`"$logFile`"") }
     if ($mvnwFast) { $childArgs += "-mvnwFast" }
+    if ($icacheArm) { $childArgs += @("-icacheArm", $icacheArm) }
     if ($javaToolOptionsB64) { $childArgs += @("-javaToolOptionsB64", $javaToolOptionsB64) }
     elseif ($javaToolOptions) { $childArgs += @("-javaToolOptions", "`"$javaToolOptions`"") }
     $p = Start-Process -FilePath "conhost.exe" -ArgumentList ($childArgs -join ' ') -WindowStyle Normal -PassThru -Wait
@@ -124,6 +126,10 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 . "$PSScriptRoot\spring_petclinic_volume.ps1"
 $root = Set-PetClinicVolume $workspaceDrive
 $javaHome = "$root\jdk"
+if ($icacheArm) {
+    . "$PSScriptRoot\spring_petclinic_icache.ps1"
+    $javaHome = Get-PetClinicICacheJdk -Root $root -Arm $icacheArm
+}
 $workspace = "$root\spring-petclinic"
 $repo = "$root\m2\repository"
 foreach ($path in "$javaHome\bin\java.exe", "$workspace\mvnw.cmd", $repo, $env:TEMP, $env:USERPROFILE) {
@@ -219,6 +225,9 @@ function Invoke-MavenPhase {
 }
 
 try {
+if ($icacheArm) {
+    Test-PetClinicICacheOptions -JavaHome $javaHome -Arm $icacheArm
+}
 # ============================================================================
 # Clean phase (not timed)
 # ============================================================================
@@ -289,6 +298,12 @@ if ($testExit -ne 0) {
 }
 Write-RunPhaseMarker "phase.run_test.end"
 Write-RunPhaseMarker "phase.run_results.start"
+
+if ($icacheArm) {
+    Save-PetClinicICacheEvidence -Arm $icacheArm -JavaHome $javaHome -Options $javaToolOptions `
+        -OutputDir (Split-Path $logFile -Parent) -BuildLog $mavenBuildLog -TestLog $mavenTestLog `
+        -BuildSeconds $buildTime -TestSeconds $testTime
+}
 
 $testTime = [math]::Round($testDuration.TotalSeconds, 2)
 "-- spring_petclinic test completed in ${testTime}s" | log

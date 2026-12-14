@@ -1,7 +1,7 @@
 # Spring PetClinic Build & Test Workload
 
 Builds and tests the [Spring PetClinic](https://github.com/spring-projects/spring-petclinic)
-Spring Boot sample app with Maven (`mvnw`), pinned to commit `6feeae0f…` for reproducibility.
+Spring Boot sample app with Maven (`mvnw`), pinned to commit `1a87d298…` for reproducibility.
 It runs an offline `package` then `test` and reports build time and test time — a Java /
 Maven developer inner-loop benchmark.
 
@@ -9,7 +9,7 @@ Maven developer inner-loop benchmark.
 
 - winget: Microsoft OpenJDK 25, Git
 - Clones `spring-projects/spring-petclinic` @ commit
-  `6feeae0f13e0e258eedc99832416b42bb13779b1` to `<drive>\spring-petclinic`
+  `1a87d2987d2cb7bd4247859db286b068cad1c40c` to `<drive>\hobl-petclinic-volume\spring-petclinic`
 - Pre-populates a local Maven cache so builds run fully offline
 
 ## Select a workload volume on Windows
@@ -21,6 +21,26 @@ under `E:\hobl-petclinic-volume`. To override it, set
 a ready local fixed volume; there is no fallback, creation, or formatting.
 Prep runs once per drive letter. HOBL logs and results remain
 on the original HOBL drive. macOS does not take this parameter.
+
+### Windows ARM64 I-cache comparison
+
+Select one `spring_petclinic:icache_arm` per plan. Omit it for the normal workload.
+Use the same volume, foreground, wrapper, loop count and power settings for every arm.
+
+| Arm | JDK under the volume root | `BatchNMethodICacheFlushes` |
+|---|---|---|
+| A | `jdk` (Microsoft 25+36-LTS, unchanged) | Not present |
+| B | `jdk-original` (unmodified local 25+36) | Not present |
+| C | `jdk-batch` (experimental local 25+36) | Off |
+| D | Same `jdk-batch` | On |
+
+Stage `jdk-original.zip` and `jdk-batch.zip` in `petclinic-jdks` **beside** the
+host HOBL checkout, not in Git. Each archive starts at the JDK root (`bin`, `lib`,
+etc.). The DUT checks the pinned archive before extraction and the selected
+`jvm.dll` on every run. Existing unrelated directories are never overwritten.
+Leave `java_tool_options` empty: each arm uses C1 level 1, two compiler threads,
+Serial GC and unlocked diagnostic options. Each `icache-<arm>-<id>` result
+directory records JVM identity, options, timings, test cases and JaCoCo data.
 
 ### Reference benchmark (1 December 2026)
 
@@ -47,7 +67,7 @@ winget install --id git.git --source winget
 
 git clone https://github.com/spring-projects/spring-petclinic.git
 cd spring-petclinic
-git checkout 6feeae0f13e0e258eedc99832416b42bb13779b1
+git checkout 1a87d2987d2cb7bd4247859db286b068cad1c40c
 
 # Populate the Maven cache once (online)
 .\mvnw.cmd -Dmaven.repo.local=..\m2-cache dependency:go-offline

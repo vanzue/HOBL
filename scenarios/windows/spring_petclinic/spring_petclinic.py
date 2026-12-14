@@ -11,6 +11,7 @@ import re
 import core.app_scenario
 from core.parameters import Params
 from datetime import datetime
+from pathlib import Path
 
 class SpringPetClinic(core.app_scenario.Scenario):
 
@@ -27,6 +28,37 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'mvnw_fast', 'false')
     Params.setDefault(module, 'java_tool_options', '')
     Params.setDefault(module, 'foreground', 'false')
+    Params.setDefault(module, 'icache_arm', '', desc='Windows ARM64: A official, B local original, C batch off, D batch on')
+
+
+    def _configure_icache(self):
+        self.icache_arm = str(Params.get(self.module, 'icache_arm') or '').strip().upper()
+        if not self.icache_arm:
+            return
+        if self.icache_arm not in ('A', 'B', 'C', 'D'):
+            raise ValueError('icache_arm must be A, B, C, D or empty')
+        baseline = '-XX:TieredStopAtLevel=1 -XX:CICompilerCount=2 -XX:+UseSerialGC'
+        if self.java_tool_options and self.java_tool_options.split() != baseline.split():
+            raise ValueError(f'icache_arm requires empty java_tool_options or: {baseline}')
+        self.java_tool_options = baseline + ' -XX:+UnlockDiagnosticVMOptions'
+        if self.icache_arm in ('C', 'D'):
+            sign = '+' if self.icache_arm == 'D' else '-'
+            self.java_tool_options += f' -XX:{sign}BatchNMethodICacheFlushes'
+
+
+    def _upload_icache(self):
+        helper = Path(__file__).with_name(self.resources) / 'spring_petclinic_icache.ps1'
+        self._upload(str(helper), self.target, check_modified=False)
+        if self.icache_arm == 'A':
+            return
+        name = 'jdk-original' if self.icache_arm == 'B' else 'jdk-batch'
+        marker = fr'{self.workspace_drive}:\hobl-petclinic-volume\{name}\.hobl-icache.sha256'
+        if not self._check_remote_file_exists(marker, in_exec_path=False):
+            # Keep the two JDKs next to the host checkout, never in the repository.
+            archive = Path(__file__).resolve().parents[4] / 'petclinic-jdks' / f'{name}.zip'
+            if not archive.is_file():
+                raise FileNotFoundError(f'Missing PetClinic JDK: {archive}')
+            self._upload(str(archive), self.target, check_modified=False)
 
 
     def _parse_bool(self, raw, name):
@@ -94,16 +126,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.foreground = self._parse_bool(Params.get(self.module, 'foreground'), 'foreground')
         self.foreground_arg = ' -foreground' if self.foreground else ''
         self.java_tool_options = str(Params.get(self.module, 'java_tool_options') or '').strip()
+        self._configure_icache()
         if self.java_tool_options:
             if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
                 raise ValueError(f"java_tool_options contains unsupported characters: '{self.java_tool_options}'")
             b64 = base64.b64encode(self.java_tool_options.encode('utf-8')).decode('ascii')
             self.java_tool_options_arg = f' -javaToolOptionsB64 {b64}'
-            self.java_tool_options_cmd_arg = f' -javaToolOptionsB64 {b64}'
             logging.info("java_tool_options: will set JAVA_TOOL_OPTIONS=%s", self.java_tool_options)
         else:
             self.java_tool_options_arg = ''
-            self.java_tool_options_cmd_arg = ''
+        self.run_args = self.drive_arg + self.mvnw_fast_arg + self.foreground_arg + self.java_tool_options_arg
+        if self.icache_arm:
+            self.run_args += f' -icacheArm {self.icache_arm}'
         if self.cpu_affinity_mask is not None:
             logging.info("cpu_affinity: will pin workload process tree to mask 0x%X", self.cpu_affinity_mask)
         if self.mvnw_fast:
@@ -131,6 +165,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(prep_suffix)
 
+        if self.icache_arm:
+            self._upload_icache()
         if self.mvnw_fast or self.java_tool_options or self.foreground:
             logging.info("Uploading updated spring_petclinic_run.ps1 to %s", self.target)
             self._upload(
@@ -183,12 +219,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     f"-NoProfile -Command \""
                     f"[System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity = [IntPtr]{mask_hex}; "
                     f"Write-Host ('cpu_affinity: applied mask 0x{{0:X}}' -f ([System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64())); "
-                    f"& '{self.target}\\{self.module}_run.ps1' -startTime '{start_time}'{self.drive_arg}{self.mvnw_fast_arg}{self.foreground_arg}{self.java_tool_options_cmd_arg}; "
+                    f"& '{self.target}\\{self.module}_run.ps1' -startTime '{start_time}'{self.run_args}; "
                     f"exit $LASTEXITCODE\""
                 )
                 self._call(["pwsh", cmd], fail_on_exception=False)
             else:
-                self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}{self.mvnw_fast_arg}{self.foreground_arg}{self.java_tool_options_arg}"], fail_on_exception=False)
+                self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.run_args}"], fail_on_exception=False)
 
 
     def tearDown(self):
