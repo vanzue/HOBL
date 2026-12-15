@@ -88,7 +88,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             self.createPrepStatusControlFile(prep_suffix)
 
         else:
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{self.module}_run.ps1", self.target)
+            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{self.module}_run.ps1", self.target, check_modified=False)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)

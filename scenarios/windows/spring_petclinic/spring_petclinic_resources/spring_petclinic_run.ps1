@@ -152,55 +152,164 @@ if ($workspaceDrive) {
 
 Set-Location -LiteralPath $workspace -ErrorAction Stop
 
-$consoleHwnd = [IntPtr]::Zero
-if ($foreground) {
-    if (-not ('HoblFgWindow' -as [type])) {
-        Add-Type -TypeDefinition @"
+if ($foreground -and -not ('HoblFgWindow' -as [type])) {
+    Add-Type -ErrorAction Stop -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
-public static class HoblFgWindow {
+public sealed class HoblFgWindow {
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hwnd, StringBuilder buf, int maxCount);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
-    public static bool FocusWindow(IntPtr hwnd) {
+    public static bool Focused(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+
+    public static string Describe(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return "0x0";
+        uint pid = 0;
+        GetWindowThreadProcessId(hwnd, out pid);
+        var sb = new StringBuilder(128);
+        GetWindowTextW(hwnd, sb, sb.Capacity);
+        return string.Format("0x{0:X}(pid={1},title=\"{2}\")", hwnd.ToInt64(), pid, sb.ToString());
+    }
+
+    public static bool Acquire(IntPtr hwnd) {
         if (hwnd == IntPtr.Zero) return false;
-        ShowWindow(hwnd, 9);
-        ShowWindow(hwnd, 5);
-        IntPtr fg = GetForegroundWindow();
-        uint fgPid = 0;
-        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
-        uint curTid = GetCurrentThreadId();
-        keybd_event(0x12, 0, 0, UIntPtr.Zero);
-        keybd_event(0x12, 0, 2, UIntPtr.Zero);
-        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
-        return GetForegroundWindow() == hwnd;
+        for (int i = 0; i < 20; i++) {
+            if (!Focused(hwnd)) {
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) ShowWindowAsync(hwnd, 9);
+                if (i >= 10) {
+                    IntPtr fg = GetForegroundWindow();
+                    uint fgPid = 0;
+                    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+                    uint curTid = GetCurrentThreadId();
+                    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                    if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
+                } else {
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            Thread.Sleep(100);
+            if (Focused(hwnd)) return true;
+        }
+        return false;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Msg {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam, lParam;
+        public uint time;
+        public int x, y;
+        public uint reserved;
+    }
+    delegate void WinEventProc(IntPtr hook, uint evt, IntPtr window, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventProc proc, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, IntPtr hwnd, uint first, uint last);
+    [DllImport("user32.dll")] static extern bool PostThreadMessageW(uint tid, uint message, IntPtr wParam, IntPtr lParam);
+
+    readonly IntPtr target;
+    readonly Thread worker;
+    readonly ManualResetEventSlim ready = new ManualResetEventSlim();
+    uint threadId;
+    bool watching, lost;
+
+    public HoblFgWindow(IntPtr hwnd) {
+        target = hwnd;
+        worker = new Thread(Watch) { IsBackground = true };
+    }
+
+    void Watch() {
+        const uint EVENT_SYSTEM_FOREGROUND = 3;
+        threadId = GetCurrentThreadId();
+        WinEventProc changed = (h, e, window, obj, child, tid, time) => { if (window != target) lost = true; };
+        IntPtr hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, changed, 0, 0, 0);
+        watching = hook != IntPtr.Zero;
+        ready.Set();
+        if (!watching) return;
+        int result;
+        do { result = GetMessageW(out _, IntPtr.Zero, 0, 0); } while (result > 0);
+        if (!UnhookWinEvent(hook) || result < 0) lost = true;
+        GC.KeepAlive(changed);
+    }
+
+    public bool Start() {
+        worker.Start();
+        if (!ready.Wait(5000) || !watching) return false;
+        if (Focused(target)) return true;
+        Finish();
+        return false;
+    }
+
+    public bool Finish() {
+        bool focused = Focused(target);
+        const uint WM_QUIT = 0x12;
+        return watching && PostThreadMessageW(threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero)
+            && worker.Join(5000) && !lost && focused;
     }
 }
 "@
-    }
-    $consoleHwnd = [HoblFgWindow]::GetConsoleWindow()
-    $focused = [HoblFgWindow]::FocusWindow($consoleHwnd)
-    $fgNow = [HoblFgWindow]::GetForegroundWindow()
-    "Foreground conhost window active: HWND=0x$($consoleHwnd.ToInt64().ToString('X')) focused=$focused fgNow=0x$($fgNow.ToInt64().ToString('X'))" | log
 }
 
-function Assert-ForegroundFocus {
-    param([string]$PhaseName)
-    if ($foreground -and $consoleHwnd -ne [IntPtr]::Zero) {
-        $focused = [HoblFgWindow]::FocusWindow($consoleHwnd)
-        "-- Foreground [$PhaseName]: HWND=0x$($consoleHwnd.ToInt64().ToString('X')) focused=$focused" | log
+function Invoke-MavenPhase {
+    param(
+        [string]$PhaseName,
+        [string[]]$MavenArgs,
+        [string]$OutLog,
+        [bool]$Timed = $false
+    )
+    $monitor = $null
+    $hwnd = [IntPtr]::Zero
+    if ($foreground) {
+        $hwnd = [HoblFgWindow]::GetConsoleWindow()
+        $monitor = [HoblFgWindow]::new($hwnd)
+        if (-not [HoblFgWindow]::Acquire($hwnd) -or -not $monitor.Start()) {
+            $fgDesc = [HoblFgWindow]::Describe([HoblFgWindow]::GetForegroundWindow())
+            " ERROR - Cannot establish monitored foreground for $PhaseName (console=0x$($hwnd.ToInt64().ToString('X')) foreground=$fgDesc)." | log
+            Exit 1
+        }
+        "Foreground conhost: phase=$PhaseName HWND=0x$($hwnd.ToInt64().ToString('X')) focused=True" | log
     }
+    try {
+        if ($Timed) {
+            if ($PhaseName -eq 'build') { Write-RunPhaseMarker "phase.run_prep.end" }
+            Write-RunPhaseMarker "phase.run_$PhaseName.start"
+            $duration = Measure-Command {
+                & .\mvnw.cmd @MavenArgs *> $OutLog
+            }
+            $exitCode = $LASTEXITCODE
+        } else {
+            & .\mvnw.cmd @MavenArgs *> $OutLog
+            $exitCode = $LASTEXITCODE
+            $duration = $null
+        }
+    } finally {
+        if ($foreground -and $null -ne $monitor) {
+            $held = $monitor.Finish()
+            $fgDesc = [HoblFgWindow]::Describe([HoblFgWindow]::GetForegroundWindow())
+            "Foreground conhost: phase=$PhaseName HWND=0x$($hwnd.ToInt64().ToString('X')) held=$held foreground=$fgDesc" | log
+            if (-not $held) {
+                " ERROR - Foreground lost or monitoring failed during $PhaseName (foreground=$fgDesc). Discarding this run." | log
+                Exit 1
+            }
+        }
+    }
+    return [pscustomobject]@{ ExitCode = $exitCode; Duration = $duration }
 }
 
 # ============================================================================
@@ -212,57 +321,47 @@ function Assert-ForegroundFocus {
 # Measure-Command which DISCARDS stdout entirely, so file redirection is the
 # only way to capture their output.
 "-- spring_petclinic clean started" | log
-Assert-ForegroundFocus "clean"
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
-check($lastexitcode)
+$cleanResult = Invoke-MavenPhase -PhaseName "clean" -MavenArgs @("-Dmaven.repo.local=$repo", "clean") -OutLog $mavenCleanLog -Timed $false
+check($cleanResult.ExitCode)
 "-- spring_petclinic clean completed" | log
 
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
 "-- spring_petclinic build started" | log
-Assert-ForegroundFocus "build"
-Write-RunPhaseMarker "phase.run_prep.end"
-Write-RunPhaseMarker "phase.run_build.start"
 
 $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuffix.ToLower()).log"
 "-- Maven build output: $mavenBuildLog" | log
 
-$buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
-}
-if ($LASTEXITCODE -ne 0) {
+$buildResult = Invoke-MavenPhase -PhaseName "build" -MavenArgs @("-o", "-Dmaven.repo.local=$repo", "-DskipTests", "package") -OutLog $mavenBuildLog -Timed $true
+if ($buildResult.ExitCode -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
 
-$buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
+$buildTime = [math]::Round($buildResult.Duration.TotalSeconds, 2)
 "-- spring_petclinic build completed in ${buildTime}s" | log
 Write-RunPhaseMarker "phase.run_build.end"
-Write-RunPhaseMarker "phase.run_test.start"
 
 # ============================================================================
 # Test phase (timed)
 # ============================================================================
 "-- spring_petclinic test started" | log
-Assert-ForegroundFocus "test"
 
 $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
 "-- Maven test output: $mavenTestLog" | log
 
-$testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
-}
-if ($LASTEXITCODE -ne 0) {
+$testResult = Invoke-MavenPhase -PhaseName "test" -MavenArgs @("-o", "-Dmaven.repo.local=$repo", "test") -OutLog $mavenTestLog -Timed $true
+if ($testResult.ExitCode -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
     Exit 1
 }
 Write-RunPhaseMarker "phase.run_test.end"
 Write-RunPhaseMarker "phase.run_results.start"
 
-$testTime = [math]::Round($testDuration.TotalSeconds, 2)
+$testTime = [math]::Round($testResult.Duration.TotalSeconds, 2)
 "-- spring_petclinic test completed in ${testTime}s" | log
 
 # ============================================================================
