@@ -7,6 +7,7 @@ param(
     [string]$workspaceDrive,
     [string]$expectedVolumeId,
     [string]$expectedFileSystem,
+    [ValidateSet(0, 1)][int]$concurrencyTrace = 0,
     [guid]$runId
 )
 
@@ -70,6 +71,10 @@ try {
     $monitor = [PetClinicForeground]::new()
     $null = $PSBoundParameters.Remove('loop')
     $null = $PSBoundParameters.Remove('runId')
+    $null = $PSBoundParameters.Remove('concurrencyTrace')
+    if ($concurrencyTrace) {
+        $PSBoundParameters['traceRun'] = "$loop-$runId"
+    }
     $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
     if (!$workload.Parameters.ContainsKey('foregroundMonitor')) { throw ' ERROR - Stale PetClinic run script' }
     & $workload @PSBoundParameters -foregroundMonitor $monitor *>> $output

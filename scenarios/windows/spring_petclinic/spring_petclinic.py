@@ -21,6 +21,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'foreground', '0')
+    Params.setDefault(module, 'concurrency_trace', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
 
@@ -33,6 +34,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if foreground not in ('0', '1', 'false', 'true'):
             raise ValueError('foreground must be 0/1 or false/true')
         self.foreground = foreground in ('1', 'true')
+        trace = Params.get(self.module, 'concurrency_trace').strip()
+        if trace not in ('0', '1'):
+            raise ValueError('concurrency_trace must be 0 or 1')
+        self.concurrency_trace = trace == '1'
+        if self.concurrency_trace and (not self.foreground or Params.get('global', 'trace_filemode') != '1'):
+            raise ValueError('concurrency_trace requires foreground=1 and global:trace_filemode=1')
         drive = Params.get(self.module, 'workspace_drive').strip()
         filesystem = Params.get(self.module, 'workspace_filesystem').strip().upper()
         if filesystem not in ('', 'REFS', 'NTFS'):
@@ -88,12 +95,25 @@ class SpringPetClinic(core.app_scenario.Scenario):
             self.createPrepStatusControlFile(prep_suffix)
         elif self.foreground:
             # A cached prep can predate the foreground runner and its phase checks.
-            for name in ('spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'):
+            files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
+            if self.concurrency_trace:
+                files.append('concurrency.jfc')
+            for name in files:
                 self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
                              self.target, check_modified=False)
 
-        # Call base class setUp() to dump config, call tool callbacks, and start measurment
-        core.app_scenario.Scenario.setUp(self)
+        if not self.concurrency_trace:
+            return super().setUp()
+
+        # Share HOBL's WPR session with the baseline power tools.
+        previous = Params.getCalculated('trace_providers')
+        Params.setCalculated('trace_providers', previous + ' petclinic_arm64_concurrency.wprp')
+        try:
+            super().setUp()
+        finally:
+            Params.setCalculated('trace_providers', previous)
+        if not self.trace_started or 'petclinic_arm64_concurrency.wprp' not in self.trace_providers.split():
+            raise RuntimeError('PetClinic concurrency trace did not start')
 
 
     def runTest(self):
@@ -103,6 +123,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             cmd = f"{self.target}\\{self.module}_run.ps1"
             if self.foreground:
                 cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
+                if self.concurrency_trace:
+                    cmd += ' -concurrencyTrace 1'
             output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
             if self.foreground and (not isinstance(output, str) or
                                     f'FOREGROUND VALID loop={loop}' not in output.splitlines()):

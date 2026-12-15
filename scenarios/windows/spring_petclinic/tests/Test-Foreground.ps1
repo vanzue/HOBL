@@ -1,5 +1,7 @@
 # Run manually with pwsh on an unlocked Windows test desktop. Only the test's
-# own console is minimized. No installed JDK, Maven cache or HOBL drive is used.
+# own console is minimized. Optionally pass a JDK 25 java.exe to exercise JFR.
+param([string]$TraceJava)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Join-Path ([IO.Path]::GetTempPath()) "petclinic-fg-$([guid]::NewGuid())"
@@ -17,7 +19,7 @@ try {
     New-Item -ItemType File -Path "$volume\.hobl-petclinic-v1", "$volume\jdk\bin\java.exe" | Out-Null
     $resources = "$PSScriptRoot\..\spring_petclinic_resources"
     foreach ($name in 'spring_petclinic_volume.ps1', 'spring_petclinic_run.ps1',
-                      'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs') {
+                      'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs', 'concurrency.jfc') {
         Copy-Item -LiteralPath "$resources\$name" -Destination $bin
     }
     @'
@@ -26,6 +28,10 @@ echo %* >> "%~dp0phases.log"
 set "args=%*"
 if "%args:~-7%"=="package" if exist "%~dp0fail" exit /b 17
 if "%args:~-4%"=="test" if exist "%~dp0lose" pwsh.exe -NoProfile -File "%~dp0lose.ps1"
+if not defined HOBL_TEST_JAVA exit /b 0
+if "%args:~-5%"=="clean" exit /b 0
+"%HOBL_TEST_JAVA%" -version || exit /b 1
+if "%args:~-4%"=="test" if not exist "%~dp0missing" "%HOBL_TEST_JAVA%" -version || exit /b 1
 exit /b 0
 '@ | Set-Content -LiteralPath "$work\mvnw.cmd" -Encoding ascii
     @'
@@ -85,7 +91,31 @@ Start-Sleep -Milliseconds 250
         Write-Host "Rejected ${case}: $($result | ConvertTo-Json -Compress)"
         Remove-Item -LiteralPath "$work\$case"
     }
+    if ($TraceJava) {
+        $env:HOBL_TEST_JAVA = (Get-Item -LiteralPath $TraceJava).FullName
+        $reports = New-Item -ItemType Directory -Path "$work\target\surefire-reports" -Force
+        '<testsuite><testcase classname="A" name="B"/><testcase classname="A" name="C"><skipped/></testcase></testsuite>' |
+            Set-Content -LiteralPath "$reports\TEST-A.xml"
+        & pwsh.exe -NoProfile -File $runner -loop 3 -concurrencyTrace 1 @argsForRun
+        if ($LASTEXITCODE) { throw ' ERROR - Diagnostic console failed' }
+        $id = (Get-Content -LiteralPath "$data\foreground-3.json" -Raw | ConvertFrom-Json).run_id
+        $dir = "$data\concurrency-3-$id"
+        $markers = Import-Csv -LiteralPath "$dir\phases.csv"
+        $cases = Import-Csv -LiteralPath "$dir\test-cases.csv"
+        if (@(Get-ChildItem -LiteralPath $dir -Filter '*.jfr').Count -ne 3 -or
+            $markers[0].marker -ne "trace.3-$id" -or $markers.marker -notcontains 'phase.run_test.end' -or
+            ($cases.skipped -join ',') -ne 'False,True') {
+            throw ' ERROR - Incomplete JFR, phase or test evidence'
+        }
+        New-Item -ItemType File -Path "$work\missing" | Out-Null
+        $null = & pwsh.exe -NoProfile -File $runner -loop 4 -concurrencyTrace 1 @argsForRun 2>&1
+        if (!$LASTEXITCODE -or (Get-Content -LiteralPath "$data\foreground-4.json" -Raw |
+                ConvertFrom-Json).error -notmatch 'Missing Maven or Surefire JFR') {
+            throw ' ERROR - Did not reject missing test fork recording'
+        }
+    }
 } finally {
+    if ($TraceJava) { Remove-Item Env:HOBL_TEST_JAVA -ErrorAction SilentlyContinue }
     if ($mapped) { subst.exe $drive /D }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

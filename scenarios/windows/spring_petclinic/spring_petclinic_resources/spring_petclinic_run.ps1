@@ -7,6 +7,7 @@ param(
     [ValidatePattern('^$|^[A-Za-z]$')][string]$workspaceDrive = "",
     [string]$expectedVolumeId = "",
     [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
+    [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
     [object]$foregroundMonitor
 )
 
@@ -49,10 +50,34 @@ public sealed class HoblRunPhaseProvider : EventSource
 function Write-RunPhaseMarker {
     param([string]$Marker)
 
+    if ($traceRun) {
+        $utc = [datetime]::UtcNow.ToString('o')
+        $qpc = [Diagnostics.Stopwatch]::GetTimestamp()
+        [HoblRunPhaseProvider]::Log.Phase($Marker, "spring_petclinic")
+        $phaseLog.Add("$Marker,$PID,$utc,$qpc,$([Diagnostics.Stopwatch]::Frequency)")
+        return
+    }
     try {
         [HoblRunPhaseProvider]::Log.Phase($Marker, "spring_petclinic")
     } catch {
     }
+}
+
+if ($traceRun) {
+    $traceDir = Join-Path "$scriptDrive\hobl_data" "concurrency-$traceRun"
+    $settings = Join-Path $PSScriptRoot 'concurrency.jfc'
+    if (!(Test-Path -LiteralPath $settings -PathType Leaf)) { throw " ERROR - Missing $settings" }
+    New-Item -ItemType Directory -Path $traceDir -ErrorAction Stop | Out-Null
+    $phaseLog = [Collections.Generic.List[string]]::new()
+    $phaseLog.Add('marker,runner_pid,utc,qpc,qpc_frequency')
+    Write-RunPhaseMarker "trace.$traceRun"
+}
+
+function Set-PhaseRecording([string]$phase) {
+    # JAVA_TOOL_OPTIONS reaches both Maven and the Surefire JVM; %p is the JVM PID.
+    $jfr = "-XX:StartFlightRecording=settings=$settings,filename=$traceDir\$phase-%p.jfr,dumponexit=true"
+    $gc = "-Xlog:gc+init,gc+task,safepoint:file=$traceDir\$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
+    $env:JAVA_TOOL_OPTIONS = "$baseOptions `"$jfr`" -Xlog:jfr+startup=off `"$gc`"".Trim()
 }
 
 # Determine processor architecture for log file naming
@@ -149,6 +174,10 @@ check($lastexitcode)
 # Build phase (timed)
 # ============================================================================
 if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
+if ($traceRun) {
+    $baseOptions = $env:JAVA_TOOL_OPTIONS
+    Set-PhaseRecording 'build'
+}
 "-- spring_petclinic build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -168,6 +197,7 @@ $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- spring_petclinic build completed in ${buildTime}s" | log
 Write-RunPhaseMarker "phase.run_build.end"
 if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
+if ($traceRun) { Set-PhaseRecording 'test' }
 Write-RunPhaseMarker "phase.run_test.start"
 
 # ============================================================================
@@ -188,6 +218,23 @@ if ($LASTEXITCODE -ne 0) {
 Write-RunPhaseMarker "phase.run_test.end"
 if ($foregroundMonitor) { $foregroundMonitor.Finish() }
 Write-RunPhaseMarker "phase.run_results.start"
+if ($traceRun) {
+    $env:JAVA_TOOL_OPTIONS = $baseOptions
+    Copy-Item -LiteralPath $mavenBuildLog, $mavenTestLog -Destination $traceDir -ErrorAction Stop
+    $buildFiles = @(Get-ChildItem -LiteralPath $traceDir -Filter 'build-*.jfr' -File)
+    $testFiles = @(Get-ChildItem -LiteralPath $traceDir -Filter 'test-*.jfr' -File)
+    if (!$buildFiles.Count -or $testFiles.Count -lt 2 -or ($buildFiles + $testFiles | Where-Object Length -eq 0)) {
+        throw " ERROR - Missing Maven or Surefire JFR in $traceDir"
+    }
+    Get-ChildItem -LiteralPath "$workspace\target\surefire-reports" -Filter 'TEST-*.xml' -File -ErrorAction Stop |
+        ForEach-Object {
+            $report = [xml](Get-Content -LiteralPath $_.FullName -Raw)
+            foreach ($case in $report.testsuite.testcase) {
+                [pscustomobject]@{ class = $case.classname; name = $case.name; skipped = $null -ne $case.skipped }
+            }
+        } | Export-Csv -LiteralPath "$traceDir\test-cases.csv" -NoTypeInformation
+    "Concurrency trace: $traceDir" | log
+}
 
 $testTime = [math]::Round($testDuration.TotalSeconds, 2)
 "-- spring_petclinic test completed in ${testTime}s" | log
@@ -235,5 +282,6 @@ $elapsedTime,$buildTime,$testTime,$scenarioRuntime
 Add-Content -Path $timeTraceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
+if ($traceRun) { $phaseLog | Set-Content -LiteralPath "$traceDir\phases.csv" -Encoding utf8 }
 
 Exit 0

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration version="2.0" label="PetClinic concurrency" description="Correlate JIT, GC and waits with Windows thread scheduling" provider="HOBL">
+  <event name="jdk.JVMInformation"><setting name="enabled">true</setting><setting name="period">beginChunk</setting></event>
+  <event name="jdk.CompilerConfiguration"><setting name="enabled">true</setting><setting name="period">beginChunk</setting></event>
+  <event name="jdk.GCConfiguration"><setting name="enabled">true</setting><setting name="period">beginChunk</setting></event>
+  <event name="jdk.GCHeapConfiguration"><setting name="enabled">true</setting><setting name="period">beginChunk</setting></event>
+  <event name="jdk.DataLoss"><setting name="enabled">true</setting></event>
+  <event name="jdk.ThreadStart"><setting name="enabled">true</setting><setting name="stackTrace">false</setting></event>
+  <event name="jdk.ThreadEnd"><setting name="enabled">true</setting></event>
+  <event name="jdk.ThreadCPULoad"><setting name="enabled">true</setting><setting name="period">100 ms</setting></event>
+  <event name="jdk.ExecutionSample"><setting name="enabled">true</setting><setting name="period">10 ms</setting></event>
+  <event name="jdk.NativeMethodSample"><setting name="enabled">true</setting><setting name="period">20 ms</setting></event>
+  <event name="jdk.Compilation"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.CompilationFailure"><setting name="enabled">true</setting></event>
+  <event name="jdk.CompilerStatistics"><setting name="enabled">true</setting><setting name="period">endChunk</setting></event>
+  <event name="jdk.Deoptimization"><setting name="enabled">true</setting><setting name="stackTrace">false</setting></event>
+  <event name="jdk.ClassLoadingStatistics"><setting name="enabled">true</setting><setting name="period">endChunk</setting></event>
+  <event name="jdk.ThreadAllocationStatistics"><setting name="enabled">true</setting><setting name="period">250 ms</setting></event>
+  <event name="jdk.GarbageCollection"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.GCHeapSummary"><setting name="enabled">true</setting></event>
+  <event name="jdk.GCPhasePause"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.GCPhaseConcurrent"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.GCPhaseParallel"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.GCCPUTime"><setting name="enabled">true</setting></event>
+  <event name="jdk.SafepointBegin"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.SafepointStateSynchronization"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.SafepointEnd"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.ExecuteVMOperation"><setting name="enabled">true</setting><setting name="threshold">0 ms</setting></event>
+  <event name="jdk.JavaMonitorEnter"><setting name="enabled">true</setting><setting name="threshold">1 ms</setting><setting name="stackTrace">true</setting></event>
+  <event name="jdk.JavaMonitorWait"><setting name="enabled">true</setting><setting name="threshold">1 ms</setting><setting name="stackTrace">true</setting></event>
+  <event name="jdk.ThreadPark"><setting name="enabled">true</setting><setting name="threshold">1 ms</setting><setting name="stackTrace">true</setting></event>
+  <event name="jdk.ThreadSleep"><setting name="enabled">true</setting><setting name="threshold">1 ms</setting><setting name="stackTrace">true</setting></event>
+  <event name="jdk.FileRead"><setting name="enabled">true</setting><setting name="threshold">2 ms</setting><setting name="stackTrace">true</setting></event>
+  <event name="jdk.FileWrite"><setting name="enabled">true</setting><setting name="threshold">2 ms</setting><setting name="stackTrace">true</setting></event>
+</configuration>

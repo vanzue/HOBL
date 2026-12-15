@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="PetClinicKernel" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="384"/>
+    </SystemCollector>
+    <EventCollector Id="PetClinicEvents" Name="PetClinic concurrency">
+      <BufferSize Value="1024"/>
+      <Buffers Value="128"/>
+    </EventCollector>
+    <SystemProvider Id="PetClinicScheduler">
+      <Keywords>
+        <Keyword Value="CpuConfig"/>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+        <Keyword Value="IdealProcessor"/>
+        <Keyword Value="SampledProfile"/>
+        <Keyword Value="DPC"/>
+        <Keyword Value="Interrupt"/>
+        <Keyword Value="Power"/>
+        <Keyword Value="IdleStates"/>
+        <Keyword Value="DiskIO"/>
+        <Keyword Value="DiskIOInit"/>
+        <Keyword Value="HardFaults"/>
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile"/>
+        <Stack Value="CSwitch"/>
+        <Stack Value="ReadyThread"/>
+      </Stacks>
+    </SystemProvider>
+    <HardwareCounter Id="PetClinicArm64" Strict="true">
+      <Counters>
+        <Counter Value="InstructionRetired"/>
+        <Counter Value="CycleCount"/>
+        <Counter Value="BranchMisprediction"/>
+        <Counter Value="ICacheRefill"/>
+        <Counter Value="DCacheRefill"/>
+        <Counter Value="L2DCacheRefill"/>
+      </Counters>
+      <Events><Event Value="CSwitch"/></Events>
+    </HardwareCounter>
+    <EventProvider Id="PetClinicPhases" Name="9f0f6e2e-8d06-4d2f-b8f5-6f1f2d5a1c01" Level="5"/>
+    <EventProvider Id="PetClinicPPM" Name="Microsoft-Windows-Kernel-Processor-Power" Level="6" NonPagedMemory="true">
+      <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
+      <CaptureStateOnSave><Keyword Value="0xFFFFFFFF"/></CaptureStateOnSave>
+    </EventProvider>
+    <EventProvider Id="PetClinicPower" Name="Microsoft-Windows-Kernel-Power" Level="6" NonPagedMemory="true">
+      <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
+      <CaptureStateOnSave><Keyword Value="0xFFFFFFFF"/></CaptureStateOnSave>
+    </EventProvider>
+    <Profile Id="Trace.Verbose.File" Name="Trace" Description="PetClinic ARM64 scheduling, PMCs, power and phases" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="PetClinicKernel">
+          <SystemProviderId Value="PetClinicScheduler"/>
+          <HardwareCounterId Value="PetClinicArm64"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="PetClinicEvents">
+          <EventProviders>
+            <EventProviderId Value="PetClinicPhases"/>
+            <EventProviderId Value="PetClinicPPM"/>
+            <EventProviderId Value="PetClinicPower"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

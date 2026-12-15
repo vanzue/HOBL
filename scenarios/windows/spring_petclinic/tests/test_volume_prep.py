@@ -9,9 +9,13 @@ from unittest.mock import Mock, patch
 class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
-        values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS')
+        values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
+                      concurrency_trace='0', trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
+        self.providers = {'trace_providers': 'power_light.wprp'}
+        params.getCalculated.side_effect = self.providers.get
+        params.setCalculated.side_effect = self.providers.__setitem__
         modules = {'core': SimpleNamespace(app_scenario=fw), 'core.app_scenario': fw,
                    'core.parameters': SimpleNamespace(Params=params)}
         with patch.dict(sys.modules, modules):
@@ -72,6 +76,33 @@ class VolumePrepTests(unittest.TestCase):
     def test_invalid_foreground_is_not_a_background_run(self):
         with self.assertRaisesRegex(ValueError, 'foreground'):
             self._make_scenario(foreground='typo').setUp()
+
+    def test_trace_uses_one_session_and_refreshes_cached_settings(self):
+        s = self._make_scenario(foreground='1', concurrency_trace='1')
+        s.checkPrepStatus = lambda keys: False
+
+        def start(scenario):
+            scenario.trace_providers = self.providers['trace_providers']
+            scenario.trace_started = True
+
+        with patch.object(type(s).__base__, 'setUp', start):
+            s.setUp()
+        self.assertEqual(s.trace_providers.split(), ['power_light.wprp', 'petclinic_arm64_concurrency.wprp'])
+        self.assertEqual(self.providers['trace_providers'], 'power_light.wprp')
+        self.assertTrue(any(c.args[0].endswith('concurrency.jfc') for c in s._upload.call_args_list))
+        s._call = Mock(return_value='FOREGROUND VALID loop=1')
+        s.runTest()
+        self.assertIn('-loop 1 -concurrencyTrace 1', s._call.call_args.args[0][1])
+
+    def test_trace_rejects_missing_foreground_file_mode_or_recorder(self):
+        for options in ({}, {'foreground': '1', 'trace_filemode': '0'}):
+            with self.assertRaisesRegex(ValueError, 'concurrency_trace'):
+                self._make_scenario(concurrency_trace='1', **options).setUp()
+        s = self._make_scenario(concurrency_trace='1', foreground='1')
+        s.trace_started = False
+        with self.assertRaisesRegex(RuntimeError, 'trace did not start'):
+            s.setUp()
+        self.assertEqual(self.providers['trace_providers'], 'power_light.wprp')
 
     def test_filesystem_without_drive_is_rejected(self):
         s = self._make_scenario(workspace_drive='', workspace_filesystem='ReFS')
