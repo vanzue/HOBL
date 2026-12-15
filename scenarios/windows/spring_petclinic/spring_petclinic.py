@@ -28,6 +28,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'mvnw_fast', 'false')
     Params.setDefault(module, 'java_tool_options', '')
     Params.setDefault(module, 'foreground', 'false')
+    Params.setDefault(module, 'default_jvm', '0', desc='Matched ARM64 baseline with Microsoft JDK 25+36 and default JIT/GC')
     Params.setDefault(module, 'icache_arm', '', desc='Windows ARM64: A official, B local original, C batch off, D batch on')
 
 
@@ -123,10 +124,17 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.defender_exclude_mode = self._parse_defender_exclude(Params.get(self.module, 'defender_exclude'))
         self.cpu_affinity_mask = self._parse_cpu_affinity(Params.get(self.module, 'cpu_affinity'))
         self.mvnw_fast = self._parse_bool(Params.get(self.module, 'mvnw_fast'), 'mvnw_fast')
-        self.mvnw_fast_arg = ' -mvnwFast' if self.mvnw_fast else ''
         self.foreground = self._parse_bool(Params.get(self.module, 'foreground'), 'foreground')
         self.java_tool_options = str(Params.get(self.module, 'java_tool_options') or '').strip()
+        self.default_jvm = self._parse_bool(Params.get(self.module, 'default_jvm'), 'default_jvm')
         self._configure_icache()
+        if self.default_jvm:
+            if self.java_tool_options or self.icache_arm or self.cpu_affinity_mask or self.defender_exclude_mode:
+                raise ValueError('default_jvm requires no java_tool_options, icache_arm, cpu_affinity or defender_exclude')
+            if int(self.loops) < 1:
+                raise ValueError('default_jvm requires at least one loop')
+            self.mvnw_fast = self.foreground = True
+        self.mvnw_fast_arg = ' -mvnwFast' if self.mvnw_fast else ''
         self.foreground_arg = ' -foreground' if self.foreground else ''
         if self.java_tool_options:
             if not re.fullmatch(r'[A-Za-z0-9_\-=+:.,/\s]+', self.java_tool_options):
@@ -161,13 +169,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
             # Excute prep script
             logging.info("Executing prep, this make take 10-15 minutes...")
             try:
-                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{self.drive_arg}"], fail_on_exception=False, timeout=3600)
+                prep_args = self.drive_arg + (' -defaultJvm' if self.default_jvm else '')
+                self._call(["pwsh", f"{self.target}\\{self.module}_prep.ps1{prep_args}"], fail_on_exception=False, timeout=3600)
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(prep_suffix)
 
         if self.icache_arm:
             self._upload_icache()
+        if self.default_jvm:
+            volume = Path(__file__).with_name(self.resources) / 'spring_petclinic_volume.ps1'
+            self._upload(str(volume), self.target, check_modified=False)
+            self._upload(r"utilities\open_source\PetClinicBaseline.java", self.target, check_modified=False)
         if self.mvnw_fast or self.java_tool_options or self.foreground:
             logging.info("Uploading updated spring_petclinic_run.ps1 to %s", self.target)
             self._upload(
@@ -211,10 +224,19 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.default_jvm and self.trace_providers:
+            raise ValueError('Disable trace collection for default_jvm scoring')
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            if self.cpu_affinity_mask is not None:
+            if self.default_jvm:
+                cmd = (f'-NoProfile -File "{self.target}\\{self.module}_run.ps1" -startTime {start_time}'
+                       f'{self.run_args} -defaultJvmLoop {i + 1}')
+                self._call(["pwsh", cmd], fail_on_exception=False)
+                evidence = fr'{self.dut_data_path}\default-jvm-{i + 1}\phase-times.tsv'
+                if not self._check_remote_file_exists(evidence, in_exec_path=False):
+                    raise RuntimeError(f'Missing verified baseline timings: {evidence}')
+            elif self.cpu_affinity_mask is not None:
                 mask_hex = f"0x{self.cpu_affinity_mask:X}"
                 cmd = (
                     f"-NoProfile -Command \""

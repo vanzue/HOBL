@@ -22,12 +22,48 @@ a ready local fixed volume; there is no fallback, creation, or formatting.
 Prep runs once per drive letter. HOBL logs and results remain
 on the original HOBL drive. macOS does not take this parameter.
 
+### Matched default-JVM baseline (Windows ARM64 and Apple Silicon)
+
+Use the official Microsoft OpenJDK **25+36-LTS** on both platforms. **Do not
+select I-cache arm A**: it uses that binary but forces C1, two compiler threads
+and Serial GC. Remove `icache_arm` and `java_tool_options` from cloned plans.
+Use separate plans without trace providers, PMU collection or JFR.
+
+| Platform | Scenario parameters |
+|---|---|
+| Windows | `spring_petclinic:default_jvm=1 spring_petclinic:loops=5 spring_petclinic:workspace_drive=E` |
+| macOS | `mac_spring_petclinic:default_jvm=1 mac_spring_petclinic:loops=5` |
+
+Keep the Windows `power_mode` and `ppm_tune` tools enabled on AC with
+`power_mode:mode="best performance"`, EPP 0 and minimum unparked cores 100%.
+Confirm ReFS in `workload.txt`. The scenario requires monitored foreground and
+CMD Wrapper cache hits for both timed phases, without affinity or Defender
+exclusions. macOS uses its own checkout, SHA-256-verified JDK, caches and
+`11-default-jvm` prep marker, not Homebrew Java or a cached legacy runner.
+
+Both runners clear inherited JVM and Maven options and set only `user.home`
+and `java.io.tmpdir` via `JAVA_TOOL_OPTIONS`. They reject stale source or
+extra `.mvn` settings. JIT and GC choices are left to the JVM. For each loop,
+exclude `clean`, add the wall times of offline `-DskipTests package` and
+offline `test`, and keep the project's full JaCoCo instrumentation. Report
+loop 1 separately as warmup and average loops 2–5, not the last results CSV.
+
+Each `default-jvm-<loop>` directory contains `phase-times.tsv`, the Maven logs,
+`workload.txt`, `jvm.txt`, `suite-order.txt` (Maven order), `test-order.tsv`
+(report order within each suite), sorted `test-cases.tsv`, `jacoco.exec` and
+`jacoco.xml`. JaCoCo reporting and the JVM defaults snapshot run **after**
+timing. The snapshot is not a trace of the measured JVMs. The runner checks
+the Maven and Surefire runtimes, 79 passed / 4 skipped and application coverage
+totals. Compare case identities, order and per-class coverage across platforms
+before interpreting the Windows/macOS ratio.
+
 ### Windows ARM64 I-cache comparison
 
 Select one `spring_petclinic:icache_arm` per plan. Omit it for the normal workload.
 Use the same volume, wrapper, loop count and power settings for every arm.
 All four arms require a foreground console, even if the profile omits `foreground`
-or sets it to `false`. Other runs opt in with `spring_petclinic:foreground=true`.
+or sets it to `false`. Outside these comparisons and the default-JVM baseline,
+opt in with `spring_petclinic:foreground=true`.
 Use an unlocked interactive desktop. Before `clean`, `package` and `test`, the
 runner retries foreground acquisition outside the timer. A failed acquisition,
 monitor failure or focus switch during Maven fails the run rather than publishing

@@ -10,18 +10,27 @@ param(
     [switch]$inForegroundWindow,
     [string]$javaToolOptions = "",
     [string]$javaToolOptionsB64 = "",
+    [ValidateRange('NonNegative')][int]$defaultJvmLoop = 0,
     [ValidateSet('A','B','C','D')][string]$icacheArm
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 
-if ($icacheArm) { $foreground = $true }
+if ($defaultJvmLoop) {
+    if ($icacheArm -or $javaToolOptions -or $javaToolOptionsB64) {
+        throw " ERROR - Default JVM runs cannot select an I-cache arm or supply JVM options"
+    }
+    $mvnwFast = $true
+    $ErrorActionPreference = 'Stop'
+}
+if ($icacheArm -or $defaultJvmLoop) { $foreground = $true }
 if ($foreground -and -not $inForegroundWindow) {
     $fgExitFile = "$scriptDrive\hobl_data\spring_petclinic_fg_exit.txt"
     Set-Content -Path $fgExitFile -Value "1" -Encoding ascii -ErrorAction Stop
     $childArgs = @("pwsh.exe", "-NoProfile", "-File", "`"$PSCommandPath`"", "-inForegroundWindow", "-foreground", "-workspaceDrive", $workspaceDrive, "-startTime", "`"$startTime`"")
     if ($logFile) { $childArgs += @("-logFile", "`"$logFile`"") }
     if ($mvnwFast) { $childArgs += "-mvnwFast" }
+    if ($defaultJvmLoop) { $childArgs += @("-defaultJvmLoop", $defaultJvmLoop) }
     if ($icacheArm) { $childArgs += @("-icacheArm", $icacheArm) }
     if ($javaToolOptionsB64) { $childArgs += @("-javaToolOptionsB64", $javaToolOptionsB64) }
     elseif ($javaToolOptions) { $childArgs += @("-javaToolOptions", "`"$javaToolOptions`"") }
@@ -117,7 +126,7 @@ Write-RunPhaseMarker "phase.run_prep.start"
 $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
 
 . "$PSScriptRoot\spring_petclinic_volume.ps1"
-$root = Set-PetClinicVolume $workspaceDrive
+$root = if ($defaultJvmLoop) { Set-PetClinicVolume $workspaceDrive -DefaultJvm } else { Set-PetClinicVolume $workspaceDrive }
 $javaHome = "$root\jdk"
 if ($icacheArm) {
     . "$PSScriptRoot\spring_petclinic_icache.ps1"
@@ -133,6 +142,31 @@ $Env:Path = "$javaHome\bin;" + $Env:Path
 "Set JAVA_HOME to: $javaHome" | log
 
 Set-Location -LiteralPath $workspace -ErrorAction Stop
+
+$cleanArgs = @("-Dmaven.repo.local=$repo", "clean")
+if ($defaultJvmLoop) {
+    if (!(Test-PetClinicDefaultJdk $javaHome)) {
+        " ERROR - Re-prep $workspaceDrive with the official Microsoft OpenJDK 25+36-LTS ARM64 JVM" | log
+        Exit 1
+    }
+    $revision = git rev-parse HEAD
+    if ($LASTEXITCODE -or $revision -ne '1a87d2987d2cb7bd4247859db286b068cad1c40c') {
+        " ERROR - Wrong PetClinic revision: $revision. Re-prep the selected volume." | log
+        Exit 1
+    }
+    $changes = git status --porcelain --untracked-files=all --ignored -- . ':(exclude)target'
+    if ($LASTEXITCODE -or $changes) {
+        " ERROR - Modified PetClinic checkout or extra files (including .mvn settings) at $workspace" | log
+        Exit 1
+    }
+    $roundDir = Join-Path (Split-Path $logFile -Parent) "default-jvm-$defaultJvmLoop"
+    New-Item -Path $roundDir -ItemType Directory | Out-Null
+    $hash = (Get-FileHash -LiteralPath "$javaHome\bin\server\jvm.dll").Hash
+    $fs = [IO.DriveInfo]::new("${workspaceDrive}:\").DriveFormat
+    "source_commit=$revision`njvm_sha256=$hash`nworkspace=$workspace`nfilesystem=$fs" | Set-Content "$roundDir\workload.txt"
+    $cleanArgs = @('-V') + $cleanArgs
+    "Default JVM loop $defaultJvmLoop`: $revision, $javaHome, $fs, $roundDir" | log
+}
 
 $mvnwCmd = ".\mvnw.cmd"
 $fastWrapperCopy = $null
@@ -302,7 +336,8 @@ if ($icacheArm) {
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-$null = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs @("-Dmaven.repo.local=$repo", "clean") -OutLog $mavenCleanLog -PhaseName "clean"
+$null = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs $cleanArgs -OutLog $mavenCleanLog -PhaseName "clean"
+if ($defaultJvmLoop) { $env:HOBL_MVNW_CACHE_ONLY = '1' }
 "-- spring_petclinic clean completed" | log
 
 # ============================================================================
@@ -326,6 +361,16 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testTime = Invoke-MavenPhase -MvnwPath $mvnwCmd -MavenArgs @("-o", "-Dmaven.repo.local=$repo", "test") -OutLog $mavenTestLog -PhaseName "test"
+if ($defaultJvmLoop) {
+    Copy-Item -LiteralPath $mavenCleanLog -Destination "$roundDir\maven-clean.log"
+    Copy-Item -LiteralPath $mavenBuildLog -Destination "$roundDir\maven-package.log"
+    Copy-Item -LiteralPath $mavenTestLog -Destination "$roundDir\maven-test.log"
+    # The project's report goal runs at package, before the separate test JVM has written jacoco.exec.
+    & $mvnwCmd -o "-Dmaven.repo.local=$repo" 'org.jacoco:jacoco-maven-plugin:0.8.16:report' *> "$roundDir\jacoco-report.log"
+    if ($LASTEXITCODE) { throw " ERROR - JaCoCo reporting failed; see $roundDir\jacoco-report.log" }
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicBaseline.java" $roundDir $buildTime $testTime 2>&1 | log
+    if ($LASTEXITCODE) { throw " ERROR - Default JVM evidence failed; see $roundDir" }
+}
 } finally {
     if ($fastWrapperCopy -and (Test-Path -LiteralPath $fastWrapperCopy)) {
         Remove-Item -LiteralPath $fastWrapperCopy -Force -ErrorAction SilentlyContinue

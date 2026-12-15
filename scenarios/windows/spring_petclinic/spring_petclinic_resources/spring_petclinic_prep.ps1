@@ -3,7 +3,8 @@
 
 param(
     [string]$logFile = "",
-    [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E'
+    [ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive = 'E',
+    [switch]$defaultJvm
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -73,24 +74,33 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 # Find the Microsoft JDK installation dynamically
 $microsoftJdkBase = "${env:ProgramFiles}\Microsoft"
 $javaHome = $null
-
+$jdkDirs = @()
 if (Test-Path $microsoftJdkBase) {
-    # Look for any jdk-25.* directory
-    $jdkDirs = Get-ChildItem -Path $microsoftJdkBase -Directory -Filter "jdk-25.*" | Sort-Object Name -Descending
-    if ($jdkDirs.Count -gt 0) {
-        $javaHome = $jdkDirs[0].FullName
-        "Found Java 25 installation at: $javaHome" | log
-    }
+    $jdkDirs = @(Get-ChildItem -Path $microsoftJdkBase -Directory -Filter "jdk-25.*" | Sort-Object Name -Descending)
+}
+if ($defaultJvm) {
+    $candidates = @(
+        $env:JAVA_HOME
+        $jdkDirs.FullName
+        Get-Command java.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Path | Split-Path | Split-Path }
+    )
+    $javaHome = $candidates | Where-Object { $_ -and (Test-PetClinicDefaultJdk $_) } | Select-Object -First 1
+    if (!$javaHome) { throw " ERROR - Microsoft OpenJDK 25+36-LTS ARM64 not found. Check winget or JAVA_HOME." }
+} elseif ($jdkDirs.Count -gt 0) {
+    $javaHome = $jdkDirs[0].FullName
 }
 
 if ($javaHome -and (Test-Path $javaHome)) {
-    $root = Set-PetClinicVolume $workspaceDrive -Prep
+    $root = Set-PetClinicVolume $workspaceDrive -Prep -DefaultJvm:$defaultJvm
     $workspace = "$root\spring-petclinic"
     $repo = "$root\m2\repository"
     "Staging JDK from $javaHome to $root\jdk" | log
     robocopy $javaHome "$root\jdk" /E /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw " ERROR - JDK staging failed: $LASTEXITCODE" }
     $javaHome = "$root\jdk"
+    if ($defaultJvm -and !(Test-PetClinicDefaultJdk $javaHome)) {
+        throw " ERROR - Wrong Microsoft OpenJDK 25+36-LTS ARM64 JVM staged at $javaHome"
+    }
     $Env:JAVA_HOME = $javaHome
     "Set JAVA_HOME to: $javaHome" | log
 } else {

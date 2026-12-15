@@ -90,10 +90,21 @@ parse_time_output() {
 echo "-- mac_spring_petclinic_run.sh started $(date)" > "$LOG_FILE"
 log "-- spring_petclinic run started"
 
-# Source profile
-if [ -f ~/.zprofile ]; then
+if [ "$1" = "--default-jvm" ]; then
+    case "$2" in
+        ''|0|*[!0-9]*) log " ERROR - Expected a positive default JVM loop number"; exit 1 ;;
+    esac
+    BIN_DIR="${0%/*}"
+    . "$BIN_DIR/mac_spring_petclinic_default_jvm.sh" || exit 1
+    set_default_jvm run
+    ROUND_DIR="$LOG_DIR/default-jvm-$2"
+    SHOW_VERSION="-V"
+elif [ -f ~/.zprofile ]; then
     source ~/.zprofile
     check_status "Loading profile"
+    BIN_DIR="/Users/Shared/hobl_bin"
+    ROUND_DIR=""
+    SHOW_VERSION=""
 else
     echo " ERROR - ~/.zprofile not found"
     exit 1
@@ -102,9 +113,6 @@ fi
 # Verify required commands are available
 log "-- Verifying required commands"
 check_command "java" || exit 1
-
-# Set BIN_DIR to /Users/Shared/hobl_bin
-BIN_DIR="/Users/Shared/hobl_bin"
 
 log "-- Changing directory to: $BIN_DIR/spring-petclinic"
 
@@ -128,13 +136,25 @@ if [ ! -f "./mvnw" ]; then
 fi
 log "✓ Maven wrapper found"
 
+if [ -n "$ROUND_DIR" ]; then
+    revision=$(git rev-parse HEAD) || exit 1
+    changes=$(git status --porcelain --untracked-files=all --ignored -- . ':(exclude)target') || exit 1
+    if [ "$revision" != '1a87d2987d2cb7bd4247859db286b068cad1c40c' ] || [ -n "$changes" ]; then
+        log " ERROR - Stale or modified PetClinic checkout at $PWD ($revision). Check .mvn and re-prep."
+        exit 1
+    fi
+    mkdir "$ROUND_DIR" || exit 1
+    printf 'source_commit=%s\njvm_sha256=%s\nworkspace=%s\n' "$revision" "$JVM_SHA256" "$PWD" > "$ROUND_DIR/workload.txt" || exit 1
+    log "-- Default JVM loop $2: $revision, $JAVA_HOME, $ROUND_DIR"
+fi
+
 log "-- Cleaning previous build"
 # Redirect Maven output to a per-phase log under hobl_data so it is preserved
 # in the results share. Without redirection, stdout goes only to the RPC
 # buffer and is lost on RPC timeout.
 MAVEN_CLEAN_LOG="$LOG_DIR/mac_spring_petclinic_maven_clean.log"
 log "-- Maven clean output: $MAVEN_CLEAN_LOG"
-./mvnw -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
+./mvnw $SHOW_VERSION -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
 check_status "Maven clean"
 
 log "-- spring_petclinic build started"
@@ -161,6 +181,16 @@ parse_time_output "$LOG_DIR/mac_spring_petclinic_test_time.log" "test"
 
 log "-- spring_petclinic tests completed"
 
+if [ -n "$ROUND_DIR" ]; then
+    cp "$MAVEN_CLEAN_LOG" "$ROUND_DIR/maven-clean.log" || exit 1
+    cp "$MAVEN_BUILD_LOG" "$ROUND_DIR/maven-package.log" || exit 1
+    cp "$MAVEN_TEST_LOG" "$ROUND_DIR/maven-test.log" || exit 1
+    ./mvnw -o "-Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic" org.jacoco:jacoco-maven-plugin:0.8.16:report > "$ROUND_DIR/jacoco-report.log" 2>&1
+    check_status "Offline JaCoCo report"
+    "$JAVA_HOME/bin/java" "$BIN_DIR/PetClinicBaseline.java" "$ROUND_DIR" "$build_real" "$test_real"
+    check_status "Default JVM evidence"
+fi
+
 # ============================================================================
 # Calculate scenario_runtime and save metrics
 # ============================================================================
@@ -179,6 +209,8 @@ log "========================================"
 # Write metrics CSV file (key,value format)
 cat > "$METRICS_FILE" << EOF
 scenario_runtime,$scenario_runtime
+build_time,$build_real
+test_time,$test_real
 build_real,$build_real
 build_user,$build_user
 build_sys,$build_sys

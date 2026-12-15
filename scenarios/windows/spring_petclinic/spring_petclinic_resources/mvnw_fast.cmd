@@ -37,6 +37,10 @@
   @CALL :__MVNW_TRY_CACHE "%~dp0"
 )
 @IF NOT "%__MVNW_CMD__%"=="" GOTO :__MVNW_EXEC
+@IF "%HOBL_MVNW_CACHE_ONLY%"=="1" (
+  @ECHO  ERROR - Expected a Maven Wrapper cache hit after clean. Check the prepared distribution. 1>&2
+  @EXIT /B 1
+)
 
 @SET "__MVNW_PSMODULEP_SAVE=%PSModulePath%"
 @SET PSModulePath=

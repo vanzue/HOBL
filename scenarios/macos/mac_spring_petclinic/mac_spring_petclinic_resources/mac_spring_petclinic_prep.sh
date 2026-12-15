@@ -4,7 +4,11 @@
 
 # Set BIN_DIR to /Users/Shared/hobl_bin
 BIN_DIR="/Users/Shared/hobl_bin"
-export SUDO_ASKPASS=$BIN_DIR/get_password.sh
+if [ "$1" = "--default-jvm" ]; then
+    BIN_DIR="${0%/*}"
+else
+    export SUDO_ASKPASS=$BIN_DIR/get_password.sh
+fi
 LOG_DIR="/Users/Shared/hobl_data"
 LOG_FILE="$LOG_DIR/mac_spring_petclinic_prep.log"
 mkdir -p "$LOG_DIR"
@@ -94,56 +98,61 @@ check_status "Git fetch"
 git checkout -f 1a87d2987d2cb7bd4247859db286b068cad1c40c
 check_status "Git checkout"
 
-# Install Brew (or verify it exists at default location)
-log "-- Installing Brew"
-if [ -x /opt/homebrew/bin/brew ]; then
-    log "✓ Brew already installed at /opt/homebrew/bin/brew"
+if [ "$1" = "--default-jvm" ]; then
+    . "$BIN_DIR/mac_spring_petclinic_default_jvm.sh" || exit 1
+    set_default_jvm prep
 else
-    export NONINTERACTIVE=1
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-    check_status "Brew installation"
-fi
+    # Install Brew (or verify it exists at default location)
+    log "-- Installing Brew"
+    if [ -x /opt/homebrew/bin/brew ]; then
+        log "✓ Brew already installed at /opt/homebrew/bin/brew"
+    else
+        export NONINTERACTIVE=1
+        /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+        check_status "Brew installation"
+    fi
 
-# Verify brew is installed at expected location
-if [ ! -x /opt/homebrew/bin/brew ]; then
-    log " ERROR - Homebrew not found at /opt/homebrew/bin/brew"
-    exit 1
-fi
-log "✓ Homebrew verified at /opt/homebrew/bin/brew"
-eval "$(/opt/homebrew/bin/brew shellenv)"
-
-# Verify brew command is available
-check_command "brew" || exit 1
-
-log "-- Installing Microsoft OpenJDK 25"
-if brew list --cask microsoft-openjdk@25 >/dev/null 2>&1; then
-    log "✓ Microsoft OpenJDK 25 already installed"
-else
-    brew install --cask microsoft-openjdk@25
-    if [ $? -ne 0 ]; then
-        log " ERROR - Failed to install Microsoft OpenJDK 25"
-        log "You may need to manually run this script to enter password for sudo commands"
+    # Verify brew is installed at expected location
+    if [ ! -x /opt/homebrew/bin/brew ]; then
+        log " ERROR - Homebrew not found at /opt/homebrew/bin/brew"
         exit 1
     fi
-    log "✓ Microsoft OpenJDK 25 installed"
-fi
+    log "✓ Homebrew verified at /opt/homebrew/bin/brew"
+    eval "$(/opt/homebrew/bin/brew shellenv)"
 
-# Verify Java is available
-log "-- Verifying Java installation"
-if [ -x /Library/Java/JavaVirtualMachines/microsoft-25.jdk/Contents/Home/bin/java ]; then
-    JAVA_HOME="/Library/Java/JavaVirtualMachines/microsoft-25.jdk/Contents/Home"
-    export JAVA_HOME
-    export PATH="$JAVA_HOME/bin:$PATH"
-    log "✓ Java found at $JAVA_HOME"
-else
-    log " ERROR - Java not found at expected location"
-    exit 1
+    # Verify brew command is available
+    check_command "brew" || exit 1
+
+    log "-- Installing Microsoft OpenJDK 25"
+    if brew list --cask microsoft-openjdk@25 >/dev/null 2>&1; then
+        log "✓ Microsoft OpenJDK 25 already installed"
+    else
+        brew install --cask microsoft-openjdk@25
+        if [ $? -ne 0 ]; then
+            log " ERROR - Failed to install Microsoft OpenJDK 25"
+            log "You may need to manually run this script to enter password for sudo commands"
+            exit 1
+        fi
+        log "✓ Microsoft OpenJDK 25 installed"
+    fi
+
+    # Verify Java is available
+    log "-- Verifying Java installation"
+    if [ -x /Library/Java/JavaVirtualMachines/microsoft-25.jdk/Contents/Home/bin/java ]; then
+        JAVA_HOME="/Library/Java/JavaVirtualMachines/microsoft-25.jdk/Contents/Home"
+        export JAVA_HOME
+        export PATH="$JAVA_HOME/bin:$PATH"
+        log "✓ Java found at $JAVA_HOME"
+    else
+        log " ERROR - Java not found at expected location"
+        exit 1
+    fi
 fi
 
 check_command "java" || exit 1
 
 # Verify Java version
-JAVA_VERSION=$(java -version 2>&1 | head -n 1 | awk -F '"' '{print $2}' | awk -F '.' '{print $1}')
+JAVA_VERSION=$(java -version 2>&1 | awk -F '"' '/^(openjdk|java) version / { split($2, v, "[.]"); print v[1]; exit }')
 if [ "$JAVA_VERSION" = "25" ]; then
     log "✓ Java version confirmed: 25"
 else
@@ -183,7 +192,7 @@ check_status "Maven clean verify"
 log ""
 log "-- Running final verification checks --"
 check_command "git" || exit 1
-check_command "brew" || exit 1
+if [ "$1" != "--default-jvm" ]; then check_command "brew" || exit 1; fi
 check_command "java" || exit 1
 
 # Verify target directory was created
