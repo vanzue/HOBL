@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
-        values = dict(platform='Windows', loops='1', workspace_drive='e:', workspace_filesystem='ReFS')
+        values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         modules = {'core': SimpleNamespace(app_scenario=fw), 'core.app_scenario': fw,
@@ -40,6 +40,38 @@ class VolumePrepTests(unittest.TestCase):
         self.assertEqual(s._call.call_count, 1)
         self.assertNotIn('-workspaceDrive', s._call.call_args[0][0][1])
         self.assertIn(s.module + s.prep_version, self.prepared)
+        s.runTest()
+        self.assertIn('spring_petclinic_run.ps1 -startTime', s._call.call_args[0][0][1])
+
+    def test_foreground_refreshes_cached_runner_and_preserves_volume(self):
+        s = self._make_scenario(foreground='true', loops='2')
+        s.setUp()
+        self.assertNotIn('foreground', s._call.call_args[0][0][1])
+        s._upload.reset_mock()
+        s.setUp()
+        self.assertEqual({c.args[0].split('\\')[-1] for c in s._upload.call_args_list},
+                         {'spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'})
+        s._call.reset_mock()
+        s._call.side_effect = ['FOREGROUND VALID loop=1', 'FOREGROUND VALID loop=2']
+        s.runTest()
+        for i, call in enumerate(s._call.call_args_list, 1):
+            self.assertIn(f'spring_petclinic_foreground.ps1" -loop {i} ', call.args[0][1])
+            self.assertIn(f'-workspaceDrive E -expectedVolumeId {self.volume} -expectedFileSystem REFS',
+                          call.args[0][1])
+
+    def test_foreground_stops_on_missing_or_stale_confirmation(self):
+        for reply in ('', 'FOREGROUND VALID loop=10', {'error': 'RPC failed'}):
+            with self.subTest(reply=reply):
+                s = self._make_scenario(foreground='1', loops='2')
+                s.setUp()
+                s._call = Mock(return_value=reply)
+                with self.assertRaisesRegex(RuntimeError, 'Missing foreground confirmation for loop 1'):
+                    s.runTest()
+                s._call.assert_called_once()
+
+    def test_invalid_foreground_is_not_a_background_run(self):
+        with self.assertRaisesRegex(ValueError, 'foreground'):
+            self._make_scenario(foreground='typo').setUp()
 
     def test_filesystem_without_drive_is_rejected(self):
         s = self._make_scenario(workspace_drive='', workspace_filesystem='ReFS')

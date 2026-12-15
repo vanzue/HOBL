@@ -1,0 +1,90 @@
+# Copyright (c) Microsoft. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+param(
+    [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$loop,
+    [Parameter(Mandatory)][string]$startTime,
+    [string]$workspaceDrive,
+    [string]$expectedVolumeId,
+    [string]$expectedFileSystem,
+    [guid]$runId
+)
+
+$ErrorActionPreference = 'Stop'
+$scriptDrive = Split-Path -Qualifier $PSScriptRoot
+$data = "$scriptDrive\hobl_data"
+if (!(Test-Path -LiteralPath $data -PathType Container)) { throw " ERROR - Missing $data" }
+$receipt = Join-Path $data "foreground-$loop.json"
+$output = Join-Path $data "foreground-$loop.log"
+
+if (!$PSBoundParameters.ContainsKey('runId')) {
+    $created = $false
+    $mutex = [Threading.Mutex]::new($true, 'Local\HoblForegroundRunner', [ref]$created)
+    try {
+        if (!$created) { throw ' ERROR - Another foreground runner is active in this session' }
+        $console = Join-Path ([Environment]::SystemDirectory) 'conhost.exe'
+        $shell = Join-Path $PSHOME 'pwsh.exe'
+        foreach ($file in $console, $shell) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw " ERROR - Missing $file" }
+        }
+        $runId = [guid]::NewGuid()
+        $launch = [Diagnostics.ProcessStartInfo]::new($console)
+        # Do not inherit the RPC host's redirected console handles.
+        $launch.UseShellExecute = $true
+        $launch.WindowStyle = 'Normal'
+        foreach ($arg in $shell, '-NoProfile', '-File', $PSCommandPath, '-runId', "$runId") {
+            $launch.ArgumentList.Add($arg)
+        }
+        foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+            $launch.ArgumentList.Add("-$($entry.Key)")
+            $launch.ArgumentList.Add("$($entry.Value)")
+        }
+        Write-Host "Foreground loop=$loop console=$console shell=$shell"
+        $process = [Diagnostics.Process]::Start($launch)
+        try { $process.WaitForExit() } finally { $process.Dispose() }
+
+        # conhost's exit code is not a receipt from the workload.
+        if (!(Test-Path -LiteralPath $receipt)) { throw " ERROR - Missing foreground receipt for loop $loop" }
+        $result = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+        if ($result.run_id -ne "$runId") { throw " ERROR - Stale foreground receipt for loop $loop" }
+        if (Test-Path -LiteralPath $output) { Get-Content -LiteralPath $output | ForEach-Object { Write-Host $_ } }
+        Write-Host "Foreground evidence: $($result | ConvertTo-Json -Compress)"
+        if ($result.valid -ne $true) { throw " ERROR - Invalid foreground loop ${loop}: $($result.error)" }
+        Write-Host "FOREGROUND VALID loop=$loop"
+    } finally {
+        if ($created) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+    exit 0
+}
+
+$result = [ordered]@{ run_id = "$runId"; loop = $loop; valid = $false; error = $null }
+$monitor = $null
+try {
+    Set-Content -LiteralPath $output -Value "Foreground loop=$loop run=$runId"
+    Add-Type -Path "$PSScriptRoot\PetClinicForeground.cs" -ReferencedAssemblies @(
+        'System.Windows.Forms', 'System.Windows.Forms.Primitives', 'System.ComponentModel.Primitives',
+        'Microsoft.Win32.Primitives', 'System.Diagnostics.Process', 'System.Threading',
+        'System.Threading.Thread', 'System.Collections'
+    )
+    $monitor = [PetClinicForeground]::new()
+    $null = $PSBoundParameters.Remove('loop')
+    $null = $PSBoundParameters.Remove('runId')
+    $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
+    if (!$workload.Parameters.ContainsKey('foregroundMonitor')) { throw ' ERROR - Stale PetClinic run script' }
+    & $workload @PSBoundParameters -foregroundMonitor $monitor *>> $output
+    if ($LASTEXITCODE -ne 0) { throw " ERROR - PetClinic exited with code $LASTEXITCODE" }
+    if (!$monitor.Completed -or ($monitor.HeldPhases -join ',') -ne 'clean,build,test') {
+        throw ' ERROR - Missing foreground validation for clean, build or test'
+    }
+    $result.valid = $true
+} catch {
+    $result.error = $_.Exception.Message
+} finally {
+    if ($monitor) {
+        $monitor.Stop()
+        $result.monitor = $monitor
+    }
+    $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+}
+if (!$result.valid) { exit 1 }

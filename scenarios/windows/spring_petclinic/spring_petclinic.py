@@ -20,6 +20,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'foreground', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
 
@@ -28,6 +29,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        foreground = Params.get(self.module, 'foreground').strip().lower()
+        if foreground not in ('0', '1', 'false', 'true'):
+            raise ValueError('foreground must be 0/1 or false/true')
+        self.foreground = foreground in ('1', 'true')
         drive = Params.get(self.module, 'workspace_drive').strip()
         filesystem = Params.get(self.module, 'workspace_filesystem').strip().upper()
         if filesystem not in ('', 'REFS', 'NTFS'):
@@ -81,6 +86,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
             if receipt is not None and not self._check_remote_file_exists(receipt, in_exec_path=False):
                 raise RuntimeError(f'Missing PetClinic prep receipt: {receipt}')
             self.createPrepStatusControlFile(prep_suffix)
+        elif self.foreground:
+            # A cached prep can predate the foreground runner and its phase checks.
+            for name in ('spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'):
+                self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
+                             self.target, check_modified=False)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
@@ -88,9 +98,15 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
-        for i in range(int(self.loops)):
-            logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
+        for loop in range(1, int(self.loops) + 1):
+            logging.info(f"Running loop {loop}")
+            cmd = f"{self.target}\\{self.module}_run.ps1"
+            if self.foreground:
+                cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
+            output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
+            if self.foreground and (not isinstance(output, str) or
+                                    f'FOREGROUND VALID loop={loop}' not in output.splitlines()):
+                raise RuntimeError(f'Missing foreground confirmation for loop {loop}')
 
 
     def tearDown(self):

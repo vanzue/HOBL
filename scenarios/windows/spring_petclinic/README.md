@@ -31,6 +31,25 @@ completion receipt on the workload volume. Replacing a volume at the same
 letter triggers prep again. HOBL logs and results remain on the original HOBL
 drive. macOS does not take these parameters.
 
+## Monitored foreground execution (Windows experiment)
+
+Set `spring_petclinic:foreground=1` on a dedicated, unlocked interactive desktop.
+The default (`0`) retains the normal RPC launch. Each foreground loop runs the
+same script in one visible console. It requests focus only before clean, then
+monitors clean, package and test without bringing the window back. Only package
+and test contribute to `scenario_runtime`. No executable list or power
+throttling override is needed.
+
+Failure to acquire focus, losing it even briefly, locking or disconnecting the
+session, or a monitoring failure invalidates the loop and stops the run. Do
+not use metrics from a failed plan. Check `foreground-<loop>.json` and
+`foreground-<loop>.log` in the results. A valid receipt confirms the console
+held focus, not the effective QoS of each Java thread.
+
+For an interactive smoke test, run `pwsh -NoProfile -File .\tests\Test-Foreground.ps1`
+from this directory. It mounts a temporary test directory with `subst`, uses a
+stub Maven wrapper and briefly minimizes its own console to check rejection.
+
 ## Run it standalone (Windows)
 
 ```powershell
