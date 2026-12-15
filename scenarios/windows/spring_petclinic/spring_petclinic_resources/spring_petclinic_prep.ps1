@@ -2,7 +2,11 @@
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
 param(
-    [string]$logFile = ""
+    [string]$logFile = "",
+    [ValidatePattern('^$|^[A-Za-z]$')][string]$workspaceDrive = "",
+    [string]$expectedVolumeId = "",
+    [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
+    [ValidatePattern('^$|^[A-Za-z0-9_-]+\.ready$')][string]$prepReceipt = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -47,6 +51,9 @@ function checkCmd {
 }
 
 Set-Content -Path $logFile -encoding utf8 "-- spring_petclinic prep started"
+if ($workspaceDrive) {
+    . "$PSScriptRoot\spring_petclinic_volume.ps1"
+}
 
 # --- Remove the msstore source before any winget install so a broken pinned
 # certificate on that source cannot fail the command (winget 0x8a15005e /
@@ -71,7 +78,24 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 "-- Setting up Java 25 environment" | log
 $javaHome = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\JDK\$jdkVersion\hotspot\MSI" -Name Path -ErrorAction SilentlyContinue
 
+$workspace = "$scriptDrive\spring-petclinic"
+$m2Repo = "$scriptDrive\temp\m2-spring-petclinic"
+$receiptPath = $null
+
 if ($javaHome -and (Test-Path "$javaHome\bin\java.exe")) {
+    if ($workspaceDrive) {
+        $root = Set-PetClinicVolume $workspaceDrive -Prep -ExpectedVolumeId $expectedVolumeId -ExpectedFileSystem $expectedFileSystem
+        if ($prepReceipt) {
+            $receiptPath = Join-Path $root $prepReceipt
+            if (Test-Path -LiteralPath $receiptPath) { Remove-Item -LiteralPath $receiptPath -ErrorAction Stop }
+        }
+        $workspace = "$root\spring-petclinic"
+        $m2Repo = "$root\m2\repository"
+        "Staging JDK from $javaHome to $root\jdk" | log
+        robocopy $javaHome "$root\jdk" /E /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw " ERROR - JDK staging failed: $LASTEXITCODE" }
+        $javaHome = "$root\jdk"
+    }
     $Env:JAVA_HOME = $javaHome
     "Set JAVA_HOME to: $javaHome" | log
 } else {
@@ -91,12 +115,19 @@ java -version 2>&1 | log
 $javaExe = "$Env:JAVA_HOME\bin\java.exe"
 if (Test-Path $javaExe) {
     try {
-        # Remove existing Java firewall rules to avoid conflicts
-        Get-NetFirewallRule -DisplayName "*OpenJDK Platform binary*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-        
-        # Add firewall rules for Java on both private and public networks
-        New-NetFirewallRule -DisplayName "OpenJDK Platform binary (Inbound TCP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol TCP
-        New-NetFirewallRule -DisplayName "OpenJDK Platform binary (Inbound UDP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol UDP
+        if ($workspaceDrive) {
+            $rule = "HOBL PetClinic $workspaceDrive OpenJDK"
+            Get-NetFirewallRule -DisplayName "$rule (Inbound *)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            New-NetFirewallRule -DisplayName "$rule (Inbound TCP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol TCP
+            New-NetFirewallRule -DisplayName "$rule (Inbound UDP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol UDP
+        } else {
+            # Remove existing Java firewall rules to avoid conflicts
+            Get-NetFirewallRule -DisplayName "*OpenJDK Platform binary*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
+            # Add firewall rules for Java on both private and public networks
+            New-NetFirewallRule -DisplayName "OpenJDK Platform binary (Inbound TCP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol TCP
+            New-NetFirewallRule -DisplayName "OpenJDK Platform binary (Inbound UDP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol UDP
+        }
 
         "Added Windows Firewall rules for Java (TCP and UDP inbound) on private and public networks" | log
     } catch {
@@ -108,39 +139,44 @@ if (Test-Path $javaExe) {
 
 $commit = "1a87d2987d2cb7bd4247859db286b068cad1c40c"
 "-- Checking out Spring PetClinic $commit" | log
-$repo = "$scriptDrive\spring-petclinic"
-if (Test-Path -LiteralPath "$repo\.git") {
-    $changes = git -C $repo status --porcelain --untracked-files=normal
+if (Test-Path -LiteralPath "$workspace\.git") {
+    $changes = git -C $workspace status --porcelain --untracked-files=normal
     check($LASTEXITCODE)
     if ($changes) {
-        " ERROR - Local changes in $repo. Use a clean checkout and re-run prep." | log
+        " ERROR - Local changes in $workspace. Use a clean checkout and re-run prep." | log
         Exit 1
     }
-    git -C $repo fetch origin $commit
+    git -C $workspace fetch origin $commit
 } else {
-    git clone --no-checkout https://github.com/spring-projects/spring-petclinic.git $repo
+    git clone --no-checkout https://github.com/spring-projects/spring-petclinic.git $workspace
 }
 check($LASTEXITCODE)
-git -C $repo checkout --detach $commit
+git -C $workspace checkout --detach $commit
 check($LASTEXITCODE)
 
 "-- Setting up Maven local repository" | log
-if (Test-Path "$scriptDrive\temp\m2-spring-petclinic") {
-    Remove-Item -Path "$scriptDrive\temp\m2-spring-petclinic" -Recurse -Force
-    "Removed existing Maven repository" | log
+if ($workspaceDrive) {
+    New-Item -ItemType Directory -Force -Path $m2Repo -ErrorAction Stop | Out-Null
+    "Using Maven repository: $m2Repo" | log
+} else {
+    if (Test-Path $m2Repo) {
+        Remove-Item -Path $m2Repo -Recurse -Force
+        "Removed existing Maven repository" | log
+    }
+    mkdir $m2Repo
+    "Created fresh Maven repository directory" | log
 }
-mkdir "$scriptDrive\temp\m2-spring-petclinic"
-"Created fresh Maven repository directory" | log
 
 "-- Verify repo" | log
-Set-Location -LiteralPath $repo -ErrorAction Stop
+Set-Location -LiteralPath $workspace -ErrorAction Stop
 "-- Warming Maven cache online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" dependency:go-offline
+.\mvnw.cmd "-Dmaven.repo.local=$m2Repo" "-DskipTests" dependency:go-offline
 check($LASTEXITCODE)
 
 "-- Verifying repo online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean verify
+.\mvnw.cmd "-Dmaven.repo.local=$m2Repo" clean verify
 check($LASTEXITCODE)
 
 "-- spring_petclinic prep completed" | log
+if ($receiptPath) { New-Item -ItemType File -Path $receiptPath -ErrorAction Stop | Out-Null }
 Exit 0
