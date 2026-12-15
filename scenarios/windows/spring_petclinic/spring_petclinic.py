@@ -22,8 +22,6 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
-    Params.setDefault(module, 'foreground', 'false')
-    Params.setDefault(module, 'high_qos', 'false')
 
 
     def setUp(self):
@@ -32,14 +30,6 @@ class SpringPetClinic(core.app_scenario.Scenario):
         self.loops = Params.get(self.module, 'loops')
         drive = Params.get(self.module, 'workspace_drive').strip()
         filesystem = Params.get(self.module, 'workspace_filesystem').strip().upper()
-        fg_raw = str(Params.get(self.module, 'foreground')).strip().lower()
-        if fg_raw not in ('true', 'false', '1', '0'):
-            raise ValueError('foreground must be true or false')
-        self.fg_arg = ' -foreground:$true' if fg_raw in ('true', '1') else ''
-        qos_raw = str(Params.get(self.module, 'high_qos')).strip().lower()
-        if qos_raw not in ('true', 'false', '1', '0'):
-            raise ValueError('high_qos must be true or false')
-        self.qos_arg = ' -highQos:$true' if qos_raw in ('true', '1') else ''
         if filesystem not in ('', 'REFS', 'NTFS'):
             raise ValueError('workspace_filesystem must be empty, ReFS or NTFS')
         if filesystem and not drive:
@@ -92,9 +82,6 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 raise RuntimeError(f'Missing PetClinic prep receipt: {receipt}')
             self.createPrepStatusControlFile(prep_suffix)
 
-        else:
-            self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{self.module}_run.ps1", self.target, check_modified=False)
-
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
 
@@ -103,7 +90,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}{self.fg_arg}{self.qos_arg}"], fail_on_exception=False)
+            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
 
 
     def tearDown(self):
