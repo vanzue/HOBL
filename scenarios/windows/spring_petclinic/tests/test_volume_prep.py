@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
-        values = dict(platform='Windows', loops='1', workspace_drive='e:', workspace_filesystem='ReFS', foreground='true')
+        values = dict(platform='Windows', loops='1', workspace_drive='e:', workspace_filesystem='ReFS', foreground='false', high_qos='false')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         modules = {'core': SimpleNamespace(app_scenario=fw), 'core.app_scenario': fw,
@@ -61,18 +61,27 @@ class VolumePrepTests(unittest.TestCase):
         s.setUp()
         self.assertEqual(prep_uploads(), 3)
 
-    def test_foreground_default_and_opt_out(self):
-        s_on = self._make_scenario(workspace_drive='', workspace_filesystem='', foreground='true')
-        s_on.setUp()
-        s_on.runTest()
-        self.assertEqual(s_on.fg_arg, '')
-        self.assertNotIn('-foreground:$false', s_on._call.call_args[0][0][1])
+    def test_foreground_and_high_qos_flags(self):
+        s_default = self._make_scenario(workspace_drive='', workspace_filesystem='')
+        s_default.setUp()
+        s_default.runTest()
+        self.assertEqual(s_default.fg_arg, '')
+        self.assertEqual(s_default.qos_arg, '')
+        self.assertNotIn('-foreground', s_default._call.call_args[0][0][1])
+        self.assertNotIn('-highQos', s_default._call.call_args[0][0][1])
 
-        s_off = self._make_scenario(workspace_drive='', workspace_filesystem='', foreground='false')
-        s_off.setUp()
-        s_off.runTest()
-        self.assertEqual(s_off.fg_arg, ' -foreground:$false')
-        self.assertIn('-foreground:$false', s_off._call.call_args[0][0][1])
+        s_qos = self._make_scenario(workspace_drive='', workspace_filesystem='', high_qos='true')
+        s_qos.setUp()
+        s_qos.runTest()
+        self.assertEqual(s_qos.qos_arg, ' -highQos:$true')
+        self.assertIn('-highQos:$true', s_qos._call.call_args[0][0][1])
+        self.assertNotIn('-foreground', s_qos._call.call_args[0][0][1])
+
+        s_fg = self._make_scenario(workspace_drive='', workspace_filesystem='', foreground='true')
+        s_fg.setUp()
+        s_fg.runTest()
+        self.assertEqual(s_fg.fg_arg, ' -foreground:$true')
+        self.assertIn('-foreground:$true', s_fg._call.call_args[0][0][1])
 
     def test_unsuccessful_prep_not_cached(self):
         self.scenario._check_remote_file_exists.return_value = False

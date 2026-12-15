@@ -7,7 +7,8 @@ param(
     [ValidatePattern('^$|^[A-Za-z]$')][string]$workspaceDrive = "",
     [string]$expectedVolumeId = "",
     [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
-    [bool]$foreground = $true,
+    [bool]$foreground = $false,
+    [bool]$highQos = $false,
     [switch]$inForegroundWindow
 )
 
@@ -17,6 +18,7 @@ if ($foreground -and -not $inForegroundWindow) {
     $fgExitFile = "$scriptDrive\hobl_data\spring_petclinic_fg_exit.txt"
     Set-Content -Path $fgExitFile -Value "1" -Encoding ascii
     $childArgs = @("pwsh.exe", "-NoProfile", "-File", "`"$PSCommandPath`"", "-inForegroundWindow", "-foreground:`$true", "-startTime", "`"$startTime`"")
+    if ($highQos) { $childArgs += "-highQos:`$true" }
     if ($logFile) { $childArgs += @("-logFile", "`"$logFile`"") }
     if ($workspaceDrive) { $childArgs += @("-workspaceDrive", $workspaceDrive) }
     if ($expectedVolumeId) { $childArgs += @("-expectedVolumeId", $expectedVolumeId) }
@@ -151,6 +153,133 @@ if ($workspaceDrive) {
 }
 
 Set-Location -LiteralPath $workspace -ErrorAction Stop
+
+$highQosController = $null
+if ($highQos) {
+    if (-not ('HoblHighQos' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public sealed class HoblHighQos : IDisposable {
+    const int ProcessPowerThrottling = 4;
+    const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+    const uint PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+    const uint PROCESS_SET_INFORMATION = 0x0200;
+    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const int JobObjectAssociateCompletionPortInformation = 7;
+    const uint JOB_OBJECT_MSG_NEW_PROCESS = 6;
+    static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_POWER_THROTTLING_STATE {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        public IntPtr CompletionKey;
+        public IntPtr CompletionPort;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref PROCESS_POWER_THROTTLING_STATE info, int size);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr attrs, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateIoCompletionPort(IntPtr fileHandle, IntPtr existingPort, UIntPtr key, uint threads);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_ASSOCIATE_COMPLETION_PORT info, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetQueuedCompletionStatus(IntPtr port, out uint bytes, out UIntPtr key, out IntPtr overlapped, uint timeoutMs);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool PostQueuedCompletionStatus(IntPtr port, uint bytes, UIntPtr key, IntPtr overlapped);
+
+    IntPtr job = IntPtr.Zero;
+    IntPtr iocp = IntPtr.Zero;
+    Thread worker;
+    public int Applied { get; private set; }
+    public int JavaApplied { get; private set; }
+    public int Failed { get; private set; }
+    public bool JobActive { get; private set; }
+    public int LastError { get; private set; }
+
+    public static bool DisableThrottling(IntPtr hProcess, out int err) {
+        var state = new PROCESS_POWER_THROTTLING_STATE {
+            Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask = 0
+        };
+        bool ok = SetProcessInformation(hProcess, ProcessPowerThrottling, ref state, Marshal.SizeOf(state));
+        err = ok ? 0 : Marshal.GetLastWin32Error();
+        return ok;
+    }
+
+    public bool Start() {
+        int err;
+        if (DisableThrottling(GetCurrentProcess(), out err)) Applied++; else { Failed++; LastError = err; }
+        job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); return false; }
+        iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, IntPtr.Zero, UIntPtr.Zero, 1);
+        if (iocp == IntPtr.Zero) { LastError = Marshal.GetLastWin32Error(); return false; }
+        var assoc = new JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey = job, CompletionPort = iocp };
+        if (!SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, ref assoc, Marshal.SizeOf(assoc))) {
+            LastError = Marshal.GetLastWin32Error(); return false;
+        }
+        if (!AssignProcessToJobObject(job, GetCurrentProcess())) {
+            LastError = Marshal.GetLastWin32Error(); return false;
+        }
+        JobActive = true;
+        worker = new Thread(Loop) { IsBackground = true };
+        worker.Start();
+        return true;
+    }
+
+    void Loop() {
+        uint msg; UIntPtr key; IntPtr ov;
+        while (GetQueuedCompletionStatus(iocp, out msg, out key, out ov, uint.MaxValue)) {
+            if (msg == 0 && key == UIntPtr.Zero) break;
+            if (msg == JOB_OBJECT_MSG_NEW_PROCESS) {
+                uint pid = unchecked((uint)ov.ToInt64());
+                IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (h != IntPtr.Zero) {
+                    try {
+                        int err;
+                        if (DisableThrottling(h, out err)) {
+                            Applied++;
+                            try {
+                                using (var p = Process.GetProcessById((int)pid)) {
+                                    if (p.ProcessName.IndexOf("java", StringComparison.OrdinalIgnoreCase) >= 0) JavaApplied++;
+                                }
+                            } catch {}
+                        } else { Failed++; LastError = err; }
+                    } finally { CloseHandle(h); }
+                }
+            }
+        }
+    }
+
+    public void Dispose() {
+        if (iocp != IntPtr.Zero) {
+            PostQueuedCompletionStatus(iocp, 0, UIntPtr.Zero, IntPtr.Zero);
+            if (worker != null) worker.Join(2000);
+            CloseHandle(iocp); iocp = IntPtr.Zero;
+        }
+        if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; }
+    }
+}
+"@
+    }
+    $highQosController = [HoblHighQos]::new()
+    $qosStarted = $highQosController.Start()
+    "HighQoS enabled: Start=$qosStarted JobActive=$($highQosController.JobActive) Applied=$($highQosController.Applied) Failed=$($highQosController.Failed) LastError=$($highQosController.LastError)" | log
+    if (-not $qosStarted) {
+        " ERROR - Failed to initialize HighQoS Job Object (LastError=$($highQosController.LastError))." | log
+        Exit 1
+    }
+}
 
 if ($foreground -and -not ('HoblFgWindow' -as [type])) {
     Add-Type -ErrorAction Stop -TypeDefinition @"
@@ -407,6 +536,11 @@ $elapsedTime,$buildTime,$testTime,$scenarioRuntime
 Add-Content -Path $timeTraceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
+
+if ($null -ne $highQosController) {
+    $highQosController.Dispose()
+    "HighQoS summary: JobActive=$($highQosController.JobActive) Applied=$($highQosController.Applied) JavaApplied=$($highQosController.JavaApplied) Failed=$($highQosController.Failed) LastError=$($highQosController.LastError)" | log
+}
 
 if ($inForegroundWindow) {
     Set-Content -Path "$scriptDrive\hobl_data\spring_petclinic_fg_exit.txt" -Value "0" -Encoding ascii
