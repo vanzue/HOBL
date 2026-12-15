@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
-        values = dict(platform='Windows', loops='1', workspace_drive='e:', workspace_filesystem='ReFS')
+        values = dict(platform='Windows', loops='1', workspace_drive='e:', workspace_filesystem='ReFS', foreground='true')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         modules = {'core': SimpleNamespace(app_scenario=fw), 'core.app_scenario': fw,
@@ -48,17 +48,31 @@ class VolumePrepTests(unittest.TestCase):
 
     def test_reuse_requires_same_volume_and_receipt(self):
         s = self.scenario
+        prep_uploads = lambda: sum(1 for c in s._upload.call_args_list if c[0][1] == s.dut_exec_path)
         s.setUp()
         s.setUp()
-        self.assertEqual(s._upload.call_count, 1)
+        self.assertEqual(prep_uploads(), 1)
         self.volume = '00000000-0000-0000-0000-000000000002'
         s.setUp()
-        self.assertEqual(s._upload.call_count, 2)
+        self.assertEqual(prep_uploads(), 2)
         self.assertIn(self.volume, s.drive_arg)
         self.assertIn('-expectedFileSystem REFS', s.drive_arg)
         s._check_remote_file_exists.side_effect = [False, True]
         s.setUp()
-        self.assertEqual(s._upload.call_count, 3)
+        self.assertEqual(prep_uploads(), 3)
+
+    def test_foreground_default_and_opt_out(self):
+        s_on = self._make_scenario(workspace_drive='', workspace_filesystem='', foreground='true')
+        s_on.setUp()
+        s_on.runTest()
+        self.assertEqual(s_on.fg_arg, '')
+        self.assertNotIn('-foreground:$false', s_on._call.call_args[0][0][1])
+
+        s_off = self._make_scenario(workspace_drive='', workspace_filesystem='', foreground='false')
+        s_off.setUp()
+        s_off.runTest()
+        self.assertEqual(s_off.fg_arg, ' -foreground:$false')
+        self.assertIn('-foreground:$false', s_off._call.call_args[0][0][1])
 
     def test_unsuccessful_prep_not_cached(self):
         self.scenario._check_remote_file_exists.return_value = False
