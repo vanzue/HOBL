@@ -10,7 +10,7 @@ class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
-                      concurrency_trace='0', trace_filemode='1')
+                      paired_ac='0', concurrency_trace='0', trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -103,6 +103,47 @@ class VolumePrepTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'trace did not start'):
             s.setUp()
         self.assertEqual(self.providers['trace_providers'], 'power_light.wprp')
+
+    def _paired(self, **overrides):
+        args = dict(paired_ac='1', foreground='1', iterations='1', attempts='1', loops='5',
+                    tools='power_mode ppm_core_parking_epp_sched', mode='best performance',
+                    cp_min_cores='100', epp='0', sched_policy='2')
+        args.update(overrides)
+        s = self._make_scenario(**args)
+        self.providers['trace_providers'] = ''
+        s.checkPrepStatus = lambda keys: False
+        return s
+
+    def test_paired_scores_and_diagnostic_never_start_a_plan_trace(self):
+        for trace, count in (('0', 5), ('1', 1)):
+            with self.subTest(trace=trace):
+                s = self._paired(loops=str(count), concurrency_trace=trace)
+                with patch.object(type(s).__base__, 'setUp',
+                                  lambda _: self.assertEqual(self.providers['trace_providers'], '')):
+                    s.setUp()
+                uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+                self.assertIn('PetClinicEvidence.java', uploaded)
+                for name in ('concurrency.jfc', 'petclinic_arm64_concurrency.wprp'):
+                    self.assertEqual(name in uploaded, trace == '1')
+                s._call = Mock(side_effect=[f'FOREGROUND VALID loop={n}' for n in range(1, count + 1)])
+                s.runTest()
+                self.assertEqual(s._call.call_count, count)
+                for call in s._call.call_args_list:
+                    self.assertIn('-pairedAC 1', call.args[0][1])
+                    self.assertEqual('-concurrencyTrace 1' in call.args[0][1], trace == '1')
+
+    def test_rejects_contaminated_paired_plans_before_prep(self):
+        for options in ({'concurrency_trace': '1'}, {'iterations': '2'}, {'attempts': '2'}, {'foreground': '0'},
+                        {'tools': 'power_light power_mode ppm_core_parking_epp_sched'}, {'epp': '10'}):
+            with self.subTest(options=options):
+                s = self._paired(**options)
+                with self.assertRaisesRegex(ValueError, 'paired_ac'):
+                    s.setUp()
+                s._call.assert_not_called()
+        s = self._paired()
+        self.providers['trace_providers'] = 'power_light.wprp'
+        with self.assertRaisesRegex(ValueError, 'plan-wide trace'):
+            s.setUp()
 
     def test_filesystem_without_drive_is_rejected(self):
         s = self._make_scenario(workspace_drive='', workspace_filesystem='ReFS')

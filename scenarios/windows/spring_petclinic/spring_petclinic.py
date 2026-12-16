@@ -21,6 +21,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'foreground', '0')
+    Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -46,6 +47,24 @@ class SpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('workspace_filesystem must be empty, ReFS or NTFS')
         if filesystem and not drive:
             raise ValueError('workspace_filesystem requires workspace_drive')
+
+        paired = Params.get(self.module, 'paired_ac')
+        if paired not in ('0', '1'):
+            raise ValueError('paired_ac must be 0 or 1')
+        self.paired_ac = paired == '1'
+        if self.paired_ac:
+            if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
+                    or self.loops != ('1' if self.concurrency_trace else '5')):
+                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1 separate diagnostic loop')
+            if not self.foreground or filesystem != 'REFS':
+                raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
+            tools = set(Params.get('global', 'tools').split())
+            ppm = 'ppm_core_parking_epp_sched'
+            if tools - {'display', 'audio_volume', 'run_report', 'power_mode', ppm} or Params.getCalculated('trace_providers'):
+                raise ValueError('paired_ac requires no plan-wide trace, power_light or auto_recharge; replace global:tools')
+            if (not {'power_mode', ppm} <= tools or Params.get('power_mode', 'mode').lower() != 'best performance'
+                    or [Params.get(ppm, key) for key in ('cp_min_cores', 'epp', 'sched_policy')] != ['100', '0', '2']):
+                raise ValueError('paired_ac requires Best Performance and AC PPM 100/0/2')
 
         self.drive_arg = ''
         prep_suffix = self.prep_version
@@ -102,6 +121,13 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
                              self.target, check_modified=False)
 
+        if self.paired_ac:
+            self._upload(r'scenarios\common\petclinic_trace\PetClinicEvidence.java', self.target, check_modified=False)
+            if self.concurrency_trace:
+                self._upload(r'providers\petclinic_arm64_concurrency.wprp', self.target, check_modified=False)
+            # The diagnostic runner owns one named WPR session, not HOBL's whole-plan collector.
+            return super().setUp()
+
         if not self.concurrency_trace:
             return super().setUp()
 
@@ -123,6 +149,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             cmd = f"{self.target}\\{self.module}_run.ps1"
             if self.foreground:
                 cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
+                if self.paired_ac:
+                    cmd += ' -pairedAC 1'
                 if self.concurrency_trace:
                     cmd += ' -concurrencyTrace 1'
             output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)

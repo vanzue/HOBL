@@ -43,6 +43,13 @@
       </Counters>
       <Events><Event Value="CSwitch"/></Events>
     </HardwareCounter>
+    <HardwareCounter Id="PairedArm64" Strict="true">
+      <Counters>
+        <Counter Value="InstructionRetired"/>
+        <Counter Value="CycleCount"/>
+      </Counters>
+      <Events><Event Value="CSwitch"/></Events>
+    </HardwareCounter>
     <EventProvider Id="PetClinicPhases" Name="9f0f6e2e-8d06-4d2f-b8f5-6f1f2d5a1c01" Level="5"/>
     <EventProvider Id="PetClinicPPM" Name="Microsoft-Windows-Kernel-Processor-Power" Level="6" NonPagedMemory="true">
       <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
@@ -52,11 +59,26 @@
       <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
       <CaptureStateOnSave><Keyword Value="0xFFFFFFFF"/></CaptureStateOnSave>
     </EventProvider>
-    <Profile Id="Trace.Verbose.File" Name="Trace" Description="PetClinic ARM64 scheduling, PMCs, power and phases" LoggingMode="File" DetailLevel="Verbose">
+    <Profile Id="Trace.Verbose.File" Name="Trace" Description="PetClinic ARM64 scheduling, PMCs, power and phases" LoggingMode="File" DetailLevel="Verbose" Default="true">
       <Collectors>
         <SystemCollectorId Value="PetClinicKernel">
           <SystemProviderId Value="PetClinicScheduler"/>
           <HardwareCounterId Value="PetClinicArm64"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="PetClinicEvents">
+          <EventProviders>
+            <EventProviderId Value="PetClinicPhases"/>
+            <EventProviderId Value="PetClinicPPM"/>
+            <EventProviderId Value="PetClinicPower"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="Paired.Verbose.File" Name="Paired" Description="PetClinic AC scheduling, instructions, cycles, power and phases" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="PetClinicKernel">
+          <SystemProviderId Value="PetClinicScheduler"/>
+          <HardwareCounterId Value="PairedArm64"/>
         </SystemCollectorId>
         <EventCollectorId Value="PetClinicEvents">
           <EventProviders>

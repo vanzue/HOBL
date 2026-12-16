@@ -1,0 +1,153 @@
+"""Attach Instruments to the package JVM or the Surefire fork in the single diagnostic round."""
+import ctypes
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import xml.etree.ElementTree as ET
+
+
+RESOURCES = Path(__file__).resolve().parent
+COUNTERS = 'kdebug-counters-with-kdebug-sample'
+
+
+def instruments():
+    # The selected command-line tools may not be the installed full Xcode.
+    apps = subprocess.run(['/usr/bin/mdfind', 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"'],
+                          capture_output=True, text=True, timeout=30).stdout.splitlines()
+    for developer in [None, *(str(Path(app) / 'Contents/Developer') for app in apps)]:
+        env = os.environ.copy()
+        if developer:
+            env['DEVELOPER_DIR'] = developer
+        result = subprocess.run(['/usr/bin/xcrun', '--find', 'xctrace'], env=env,
+                                capture_output=True, text=True, timeout=30)
+        exe = result.stdout.strip()
+        if result.returncode or not Path(exe).is_file():
+            continue
+        templates = subprocess.run([exe, 'list', 'templates'], env=env, capture_output=True, text=True, timeout=120)
+        if not templates.returncode and 'CPU Counters' in {s.strip() for s in templates.stdout.splitlines()}:
+            return exe, env
+    raise RuntimeError('Full Xcode with the CPU Counters template is required for D1')
+
+
+def recording_env(tmp, out, phase, role):
+    jdk = Path(os.environ['JAVA_HOME']) / 'bin'
+    manifest, jar = tmp / 'manifest', tmp / 'gate.jar'
+    manifest.write_text('Premain-Class: PetClinicGate\n\n')
+    subprocess.run([jdk / 'javac', '-d', tmp, RESOURCES / 'PetClinicGate.java'], check=True, timeout=60)
+    subprocess.run([jdk / 'jar', '--create', '--file', jar, '--manifest', manifest, '-C', tmp, 'PetClinicGate.class'],
+                   check=True, timeout=60)
+    settings = RESOURCES / 'concurrency.jfc'
+    options = (f'"-XX:StartFlightRecording=settings={settings},filename={out}/{phase}-%p.jfr,dumponexit=true,paired=true" '
+               f'-Xlog:jfr+startup=off --enable-native-access=ALL-UNNAMED "-javaagent:{jar}={role}"')
+    return dict(os.environ, HOBL_PETCLINIC_GATE=str(tmp), JAVA_TOOL_OPTIONS=options)
+
+
+def capture(exe, env, tmp, trace, role, command, work_env, stream):
+    lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    notice = 'hobl.petclinic.' + uuid.uuid4().hex
+    token, state = ctypes.c_int(), ctypes.c_int()
+    if lib.notify_register_check(notice.encode(), ctypes.byref(token)):
+        raise RuntimeError('Cannot register for Instruments readiness')
+    runner = recorder = None
+    info = dict(role=role)
+    try:
+        if lib.notify_check(token, ctypes.byref(state)):
+            raise RuntimeError('Cannot prime Instruments readiness')
+        info.update(start_utc_ns=time.time_ns(), start_monotonic_ns=time.monotonic_ns())
+        runner = subprocess.Popen(command, env=work_env)
+        deadline = time.monotonic() + 180
+        while not (markers := list(tmp.glob(role + '-*'))):
+            if runner.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f'No {role} JVM reached the Instruments gate')
+            time.sleep(0.05)
+        marker, = markers
+        pid, java_tid, kernel_tid = map(int, marker.name.split('-')[1:])
+        if min(pid, java_tid, kernel_tid) <= 0:
+            raise RuntimeError('Invalid target JVM identity')
+        info.update(pid=pid, java_tid=java_tid, kernel_tid=kernel_tid)
+        recorder = subprocess.Popen([exe, 'record', '--no-prompt', '--template', 'CPU Counters',
+                                     '--attach', str(pid), '--output', trace, '--notify-tracing-started', notice],
+                                    env=env, stdout=stream, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 90
+        while recorder.poll() is None and time.monotonic() < deadline:
+            if lib.notify_check(token, ctypes.byref(state)):
+                raise RuntimeError('Cannot read Instruments readiness')
+            if state.value:
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f'Instruments did not attach to {role} PID {pid}')
+        info.update(ready_utc_ns=time.time_ns(), ready_monotonic_ns=time.monotonic_ns())
+        (tmp / 'ready').touch()
+        if runner.wait(timeout=600):
+            raise RuntimeError(f'{role} workload failed')
+        info.update(end_utc_ns=time.time_ns(), end_monotonic_ns=time.monotonic_ns())
+    finally:
+        lib.notify_cancel(token)
+        if runner and runner.poll() is None:
+            (tmp / 'abort').touch()
+            try:
+                runner.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                runner.terminate()
+                runner.wait(timeout=15)
+        if recorder and recorder.poll() is None:
+            recorder.send_signal(signal.SIGINT)
+            try:
+                recorder.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                recorder.kill()
+                recorder.wait()
+                raise RuntimeError('Instruments failed to finalize')
+    if recorder.returncode:
+        raise RuntimeError(f'Instruments exited with {recorder.returncode}')
+    return info
+
+
+def verify(exe, env, trace, toc, info):
+    subprocess.run([exe, 'export', '--input', trace, '--toc', '--output', toc], env=env, check=True, timeout=180)
+    doc = ET.parse(toc)
+    target, = doc.findall('.//run/info/target/process')
+    if (target.get('type') != 'attached' or target.get('name') != 'java' or target.get('pid') != str(info['pid'])
+            or not any(table.get('schema') == COUNTERS for table in doc.iter('table'))):
+        raise RuntimeError('Wrong Instruments target or missing CPU Counters table')
+    with tempfile.TemporaryFile() as rows:
+        subprocess.run([exe, 'export', '--input', trace, '--xpath', f'/trace-toc/run/data/table[@schema="{COUNTERS}"]'],
+                       env=env, stdout=rows, check=True, timeout=600)
+        rows.seek(0)
+        for _, node in ET.iterparse(rows):
+            if node.tag == 'tid' and node.text == str(info['kernel_tid']):
+                rows.seek(0)
+                with gzip.open(toc.with_name(f'{info["role"]}.counters.xml.gz'), 'xb', compresslevel=1) as archive:
+                    shutil.copyfileobj(rows, archive)
+                return
+            node.clear()
+    raise RuntimeError('No CPU Counters rows for the target main thread')
+
+
+def main(out, phase, command):
+    if out.name != 'paired-D1' or phase not in ('build', 'test') or not command:
+        raise ValueError('Only the D1 package and test commands can be profiled')
+    role = 'package' if phase == 'build' else 'fork'
+    exe, env = instruments()
+    with tempfile.TemporaryDirectory(prefix='petclinic-') as folder, (out / f'{role}-xctrace.log').open('x') as stream:
+        tmp = Path(folder)
+        trace = tmp / f'{role}.trace'
+        work_env = recording_env(tmp, out, phase, role)
+        info = capture(exe, env, tmp, trace, role, command, work_env, stream)
+        (out / f'{role}-capture.json').write_text(json.dumps(info, indent=2))
+        archive = out / f'{role}-{info["pid"]}.trace.zip'
+        subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, archive], check=True, timeout=600)
+        verify(exe, env, trace, out / f'{role}.toc.xml', info)
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]), sys.argv[2], sys.argv[3:])

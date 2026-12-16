@@ -50,6 +50,57 @@ For an interactive smoke test, run `pwsh -NoProfile -File .\tests\Test-Foregroun
 from this directory. It mounts a temporary test directory with `subst`, uses a
 stub Maven wrapper and briefly minimizes its own console to check rejection.
 
+## Paired AC comparison (opt-in, Windows and macOS ARM64)
+
+Use separate plans, each with `global:iterations=1` and `global:attempts=1`. Run both five-loop scores
+first, then one diagnostic loop on each device. Keep the devices on AC. Neither
+scenario switches on a charger. Replace, rather than append to, `global:tools`:
+`power_light` starts WPR for the whole plan and `auto_recharge` may disconnect AC.
+
+Windows scoring settings (use the ready ReFS volume on the device):
+
+```text
+global:tools="display audio_volume run_report power_mode ppm_core_parking_epp_sched"
+power_mode:mode="best performance"
+spring_petclinic:workspace_drive=E spring_petclinic:workspace_filesystem=ReFS
+spring_petclinic:foreground=1 spring_petclinic:paired_ac=1
+spring_petclinic:loops=5 spring_petclinic:concurrency_trace=0
+```
+
+Keep the AC PPM tool defaults (`cp_min_cores=100`, `epp=0`, `sched_policy=2`).
+For the diagnostic plan, replace the last line with
+`spring_petclinic:loops=1 spring_petclinic:concurrency_trace=1 global:trace_filemode=1`.
+The runner starts one named WPR session after clean and stops it before
+coverage reporting, even on a workload failure. The `Paired` profile samples
+only retired instructions and cycles at context switches, alongside scheduler,
+CPU stack, power, disk and phase events. No existing recording is cancelled.
+
+Mac scoring settings:
+
+```text
+global:tools="display_brightness audio_volume run_report"
+mac_spring_petclinic:paired_ac=1
+mac_spring_petclinic:loops=5 mac_spring_petclinic:concurrency_trace=0
+```
+
+For the diagnostic plan, replace the last line with
+`mac_spring_petclinic:loops=1 mac_spring_petclinic:concurrency_trace=1`.
+Full Xcode, Instruments CPU Counters and recording permission are required.
+The diagnostic-only gate waits for Instruments on the package JVM and then
+the Surefire fork. No Maven phase is replayed to capture counters.
+
+Use `paired-S1` through `paired-S5` for scores. Only offline package and test
+are timed. The untimed clean uses `-V` to record the actual Maven and JDK
+versions; the offline JaCoCo report runs after test. Each loop keeps `phase-times.tsv`,
+power readings, Maven logs, sanitized Surefire XML, ordered and sorted test
+inventories, and JaCoCo execution data and XML. Compare test identities,
+skips and application coverage across devices before interpreting the gap.
+`paired-D1` adds per-JVM JFRs with class loads and javac timing, a role map,
+and `petclinic.etl` on Windows or two target-specific `.trace.zip` archives
+and their `.counters.xml.gz` exports on Mac. Never average D1
+into the scores or treat attachment waits as workload time. Check actual
+per-window counter coverage before attributing time to CPI or frequency.
+
 ## Run it standalone (Windows)
 
 ```powershell

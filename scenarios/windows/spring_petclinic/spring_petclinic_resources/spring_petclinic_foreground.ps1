@@ -7,6 +7,7 @@ param(
     [string]$workspaceDrive,
     [string]$expectedVolumeId,
     [string]$expectedFileSystem,
+    [ValidateSet(0, 1)][int]$pairedAC = 0,
     [ValidateSet(0, 1)][int]$concurrencyTrace = 0,
     [guid]$runId
 )
@@ -72,6 +73,10 @@ try {
     $null = $PSBoundParameters.Remove('loop')
     $null = $PSBoundParameters.Remove('runId')
     $null = $PSBoundParameters.Remove('concurrencyTrace')
+    $null = $PSBoundParameters.Remove('pairedAC')
+    if ($pairedAC) {
+        $PSBoundParameters['pairedRound'] = $loop
+    }
     if ($concurrencyTrace) {
         $PSBoundParameters['traceRun'] = "$loop-$runId"
     }

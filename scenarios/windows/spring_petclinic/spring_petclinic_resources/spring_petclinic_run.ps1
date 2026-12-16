@@ -8,6 +8,7 @@ param(
     [string]$expectedVolumeId = "",
     [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
     [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
+    [ValidateRange(0, 5)][int]$pairedRound = 0,
     [object]$foregroundMonitor
 )
 
@@ -63,19 +64,58 @@ function Write-RunPhaseMarker {
     }
 }
 
+if ($pairedRound) {
+    $ErrorActionPreference = 'Stop'
+    if (!$foregroundMonitor -or ($traceRun -and $pairedRound -ne 1)) {
+        throw ' ERROR - Paired runs require foreground monitoring and a separate single diagnostic loop'
+    }
+    foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
+        if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
+    }
+    $label = if ($traceRun) { 'D1' } else { "S$pairedRound" }
+    $pairedDir = Join-Path "$scriptDrive\hobl_data" "paired-$label"
+    New-Item -ItemType Directory -Path $pairedDir | Out-Null
+}
+
 if ($traceRun) {
-    $traceDir = Join-Path "$scriptDrive\hobl_data" "concurrency-$traceRun"
+    if ($pairedRound) {
+        $traceDir = $pairedDir
+    } else {
+        $traceDir = Join-Path "$scriptDrive\hobl_data" "concurrency-$traceRun"
+        New-Item -ItemType Directory -Path $traceDir -ErrorAction Stop | Out-Null
+    }
     $settings = Join-Path $PSScriptRoot 'concurrency.jfc'
     if (!(Test-Path -LiteralPath $settings -PathType Leaf)) { throw " ERROR - Missing $settings" }
-    New-Item -ItemType Directory -Path $traceDir -ErrorAction Stop | Out-Null
     $phaseLog = [Collections.Generic.List[string]]::new()
     $phaseLog.Add('marker,runner_pid,utc,qpc,qpc_frequency')
-    Write-RunPhaseMarker "trace.$traceRun"
+    if (!$pairedRound) { Write-RunPhaseMarker "trace.$traceRun" }
+}
+
+function Save-PairedPower([string]$Boundary) {
+    $line = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus
+    "$([datetime]::UtcNow.ToString('o'))`t$Boundary`t$line" | Add-Content -LiteralPath "$pairedDir\power.tsv"
+    if ($line -ne 'Online') { throw " ERROR - $label $Boundary requires AC power; observed $line" }
+    "Paired $label $Boundary power: On AC" | log
+}
+
+function Invoke-PairedWpr([string[]]$Arguments, [string]$Name) {
+    "$wpr $($Arguments -join ' ')" | Add-Content -LiteralPath "$pairedDir\wpr-commands.txt"
+    & $wpr @Arguments *> "$pairedDir\$Name.txt"
+    if ($LASTEXITCODE) { throw " ERROR - WPR $Name failed; see $pairedDir\$Name.txt" }
+}
+
+function Confirm-PairedCounters([string]$Boundary) {
+    Invoke-PairedWpr @('-pmcsessions') "pmc-$Boundary"
+    $sessions = Get-Content -LiteralPath "$pairedDir\pmc-$Boundary.txt" -Raw
+    if ($sessions -notmatch 'InstructionRetired' -or $sessions -notmatch 'CycleCount') {
+        throw " ERROR - Missing ARM64 counter session at $Boundary"
+    }
 }
 
 function Set-PhaseRecording([string]$phase) {
     # JAVA_TOOL_OPTIONS reaches both Maven and the Surefire JVM; %p is the JVM PID.
     $jfr = "-XX:StartFlightRecording=settings=$settings,filename=$traceDir\$phase-%p.jfr,dumponexit=true"
+    if ($pairedRound) { $jfr += ',paired=true' }
     $gc = "-Xlog:gc+init,gc+task,safepoint:file=$traceDir\$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
     $env:JAVA_TOOL_OPTIONS = "$baseOptions `"$jfr`" -Xlog:jfr+startup=off `"$gc`"".Trim()
 }
@@ -162,64 +202,88 @@ Set-Location -LiteralPath $workspace -ErrorAction Stop
 # buffer and is lost on RPC timeout. Build/test phases below are wrapped in
 # Measure-Command which DISCARDS stdout entirely, so file redirection is the
 # only way to capture their output.
+$cleanOptions = @()
+if ($pairedRound) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Save-PairedPower 'before'
+    $cleanOptions = @('-V')
+    $filesystem = [IO.DriveInfo]::new("${workspaceDrive}:\").DriveFormat
+    "workspace=$workspace", "filesystem=$filesystem" | Set-Content -LiteralPath "$pairedDir\workspace.txt"
+}
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
+.\mvnw.cmd @cleanOptions "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
-if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
-if ($traceRun) {
-    $baseOptions = $env:JAVA_TOOL_OPTIONS
-    Set-PhaseRecording 'build'
+$baseOptions = $env:JAVA_TOOL_OPTIONS
+$recordEtl = $pairedRound -and $traceRun
+if ($recordEtl) {
+    $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
+    $profile = (Get-Item -LiteralPath "$PSScriptRoot\petclinic_arm64_concurrency.wprp").FullName
+    $instance = "PetClinic-$traceRun"
+    Invoke-PairedWpr @('-pmcsessions') 'pmc-before'
+    if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-before.txt").Trim() -ne 'No PMC profile sources are being used.') {
+        throw ' ERROR - Cannot establish exclusive PMC availability; no session cancelled'
+    }
+    Invoke-PairedWpr @('-start', "${profile}!Paired.Verbose", '-filemode', '-instancename', $instance) 'wpr-start'
 }
-"-- spring_petclinic build started" | log
-Write-RunPhaseMarker "phase.run_prep.end"
-Write-RunPhaseMarker "phase.run_build.start"
+try {
+    if ($recordEtl) {
+        Confirm-PairedCounters 'start'
+        Write-RunPhaseMarker "trace.$traceRun"
+    }
+    if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
+    if ($traceRun) { Set-PhaseRecording 'build' }
+    "-- spring_petclinic build started" | log
+    Write-RunPhaseMarker "phase.run_prep.end"
+    Write-RunPhaseMarker "phase.run_build.start"
 
-$mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuffix.ToLower()).log"
-"-- Maven build output: $mavenBuildLog" | log
+    $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuffix.ToLower()).log"
+    "-- Maven build output: $mavenBuildLog" | log
+    $buildDuration = Measure-Command {
+        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
+    }
+    if ($LASTEXITCODE -ne 0) {
+        " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
+        Exit 1
+    }
+    $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
+    "-- spring_petclinic build completed in ${buildTime}s" | log
+    Write-RunPhaseMarker "phase.run_build.end"
 
-$buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
+    if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
+    if ($traceRun) { Set-PhaseRecording 'test' }
+    Write-RunPhaseMarker "phase.run_test.start"
+    "-- spring_petclinic test started" | log
+    $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
+    "-- Maven test output: $mavenTestLog" | log
+    $testDuration = Measure-Command {
+        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
+    }
+    if ($LASTEXITCODE -ne 0) {
+        " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
+        Exit 1
+    }
+    Write-RunPhaseMarker "phase.run_test.end"
+    if ($foregroundMonitor) { $foregroundMonitor.Finish() }
+    if ($pairedRound) { Save-PairedPower 'after' }
+    if ($recordEtl) { Confirm-PairedCounters 'end' }
+} finally {
+    if ($traceRun) { $env:JAVA_TOOL_OPTIONS = $baseOptions }
+    if ($recordEtl) {
+        $etl = Join-Path $pairedDir 'petclinic.etl'
+        Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
+        if (!(Get-Item -LiteralPath $etl).Length) { throw " ERROR - Empty ETL: $etl" }
+    }
 }
-if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $repo" | log
-    Exit 1
-}
-
-$buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
-"-- spring_petclinic build completed in ${buildTime}s" | log
-Write-RunPhaseMarker "phase.run_build.end"
-if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
-if ($traceRun) { Set-PhaseRecording 'test' }
-Write-RunPhaseMarker "phase.run_test.start"
-
-# ============================================================================
-# Test phase (timed)
-# ============================================================================
-"-- spring_petclinic test started" | log
-
-$mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
-"-- Maven test output: $mavenTestLog" | log
-
-$testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
-}
-if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
-    Exit 1
-}
-Write-RunPhaseMarker "phase.run_test.end"
-if ($foregroundMonitor) { $foregroundMonitor.Finish() }
 Write-RunPhaseMarker "phase.run_results.start"
-if ($traceRun) {
-    $env:JAVA_TOOL_OPTIONS = $baseOptions
+if ($traceRun -and !$pairedRound) {
     Copy-Item -LiteralPath $mavenBuildLog, $mavenTestLog -Destination $traceDir -ErrorAction Stop
     $buildFiles = @(Get-ChildItem -LiteralPath $traceDir -Filter 'build-*.jfr' -File)
     $testFiles = @(Get-ChildItem -LiteralPath $traceDir -Filter 'test-*.jfr' -File)
@@ -238,6 +302,17 @@ if ($traceRun) {
 
 $testTime = [math]::Round($testDuration.TotalSeconds, 2)
 "-- spring_petclinic test completed in ${testTime}s" | log
+
+if ($pairedRound) {
+    Copy-Item -LiteralPath $mavenCleanLog -Destination "$pairedDir\maven-clean.log"
+    Copy-Item -LiteralPath $mavenBuildLog -Destination "$pairedDir\maven-package.log"
+    Copy-Item -LiteralPath $mavenTestLog -Destination "$pairedDir\maven-test.log"
+    # The POM runs report at prepare-package, before the separate test JVM writes jacoco.exec.
+    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" 'org.jacoco:jacoco-maven-plugin:0.8.16:report' *> "$pairedDir\jacoco-report.log"
+    if ($LASTEXITCODE) { throw " ERROR - Failed to generate offline coverage in $pairedDir" }
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" $pairedDir "$buildTime" "$testTime" 2>&1 | log
+    if ($LASTEXITCODE) { throw " ERROR - Invalid paired evidence in $pairedDir" }
+}
 
 # ============================================================================
 # Calculate scenario_runtime and save metrics

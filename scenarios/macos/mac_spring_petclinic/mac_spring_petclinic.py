@@ -20,14 +20,30 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'paired_ac', '0')
+    Params.setDefault(module, 'concurrency_trace', '0')
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        paired = Params.get(self.module, 'paired_ac')
+        trace = Params.get(self.module, 'concurrency_trace')
+        if paired not in ('0', '1') or trace not in ('0', '1') or (trace == '1' and paired != '1'):
+            raise ValueError('paired_ac and concurrency_trace must be 0/1; concurrency_trace requires paired_ac=1')
+        self.paired_ac = paired == '1'
+        self.concurrency_trace = trace == '1'
+        if self.paired_ac:
+            if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
+                    or self.loops != ('1' if self.concurrency_trace else '5')):
+                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1 separate diagnostic loop')
+            tools = set(Params.get('global', 'tools').split())
+            if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
+                raise ValueError('paired_ac requires default Mac power settings and no plan-wide trace or auto_recharge')
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
+        source = os.path.join('scenarios', 'macos', self.module, self.resources)
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
@@ -45,6 +61,16 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
 
+        if self.paired_ac:
+            # Upload files individually: replacing the resources directory deletes the prepared JDK.
+            files = [os.path.join(source, f'{self.module}_run.sh'),
+                     r'scenarios\common\petclinic_trace\PetClinicEvidence.java']
+            if self.concurrency_trace:
+                files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java'),
+                              r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
+            for path in files:
+                self._upload(path, self.target, check_modified=False)
+
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
 
@@ -52,7 +78,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False)
+            command = f"{self.target}/{self.module}_run.sh"
+            if self.paired_ac:
+                label = 'D1' if self.concurrency_trace else f'S{i + 1}'
+                command += f' {label}'
+            output = self._call(["zsh", command], fail_on_exception=False)
+            if self.paired_ac and (not isinstance(output, str) or f'PAIRED VALID {label}' not in output.splitlines()):
+                raise RuntimeError(f'Missing Mac paired confirmation for {label}')
 
 
     def tearDown(self):

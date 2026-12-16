@@ -1,0 +1,85 @@
+import gzip
+import importlib.util
+import runpy
+import sys
+import tempfile
+import unittest
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('counters', ROOT / 'mac_spring_petclinic_resources/petclinic_counters.py')
+counters = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(counters)
+
+
+class PairedMacTests(unittest.TestCase):
+    def scenario(self, **overrides):
+        values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0',
+                      tools='display_brightness audio_volume run_report')
+        values.update(overrides)
+        params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
+        framework = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
+        modules = {'core': SimpleNamespace(app_scenario=framework), 'core.app_scenario': framework,
+                   'core.parameters': SimpleNamespace(Params=params)}
+        with patch.dict(sys.modules, modules):
+            cls = runpy.run_path(str(ROOT / 'mac_spring_petclinic.py'),
+                                 run_name='mac_spring_petclinic')['MacSpringPetClinic']
+        s = cls()
+        s.dut_exec_path = 'bin'
+        s.checkPrepStatus = Mock(return_value=False)
+        s._upload = Mock()
+        s._call = Mock()
+        return s
+
+    def test_cached_prep_only_refreshes_files_and_profiles_d1(self):
+        for trace, labels in (('0', ['S1', 'S2', 'S3', 'S4', 'S5']), ('1', ['D1'])):
+            with self.subTest(trace=trace):
+                s = self.scenario(loops=str(len(labels)), concurrency_trace=trace)
+                s.setUp()
+                for call in s._upload.call_args_list:
+                    self.assertEqual(call.args[1], s.target)
+                    self.assertFalse(call.kwargs['check_modified'])
+                sources = {PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list}
+                self.assertIn('mac_spring_petclinic_run.sh', sources)
+                self.assertIn('PetClinicEvidence.java', sources)
+                for source in ('petclinic_counters.py', 'PetClinicGate.java', 'concurrency.jfc'):
+                    self.assertEqual(source in sources, trace == '1')
+                s._call.side_effect = [f'PAIRED VALID {label}' for label in labels]
+                s.runTest()
+                self.assertEqual([c.args[0][1].split()[-1] for c in s._call.call_args_list], labels)
+
+    def test_invalid_shape_and_stale_confirmation_fail_closed(self):
+        for options in ({'concurrency_trace': '1'}, {'iterations': '2'}, {'attempts': '2'}, {'tools': 'auto_recharge'}):
+            s = self.scenario(**options)
+            with self.assertRaises(ValueError):
+                s.setUp()
+            s.checkPrepStatus.assert_not_called()
+        s = self.scenario()
+        s.setUp()
+        s._call.return_value = 'PAIRED VALID D1'
+        with self.assertRaisesRegex(RuntimeError, 'S1'):
+            s.runTest()
+        s._call.assert_called_once()
+
+    def test_counter_export_must_match_process_and_kernel_thread(self):
+        rows = b'<rows><row><thread><tid>804</tid></thread></row><row><thread ref="1"/></row></rows>'
+
+        def export(args, **kwargs):
+            if '--toc' in args:
+                args[-1].write_text('<trace-toc><run><info><target><process type="attached" name="java" pid="42"/>'
+                                    '</target></info><data><table schema="kdebug-counters-with-kdebug-sample"/>'
+                                    '</data></run></trace-toc>')
+            else:
+                kwargs['stdout'].write(rows)
+
+        with tempfile.TemporaryDirectory() as d, patch.object(counters.subprocess, 'run', side_effect=export):
+            args = ('xctrace', {}, 'fork.trace', Path(d) / 'toc.xml')
+            counters.verify(*args, dict(role='fork', pid=42, kernel_tid=804))
+            with gzip.open(Path(d) / 'fork.counters.xml.gz') as stream:
+                self.assertEqual(stream.read(), rows)
+            for info in (dict(pid=41, kernel_tid=804), dict(pid=42, kernel_tid=803)):
+                with self.assertRaises(RuntimeError):
+                    counters.verify(*args, info)

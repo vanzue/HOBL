@@ -5,6 +5,7 @@
 LOG_DIR="/Users/Shared/hobl_data"
 METRICS_FILE="$LOG_DIR/mac_spring_petclinic_results.csv"
 LOG_FILE="$LOG_DIR/mac_spring_petclinic_run.log"
+ROUND_LABEL=${1-}
 
 # Create log directory if it doesn't exist
 if [ ! -d "$LOG_DIR" ]; then
@@ -129,20 +130,65 @@ if [ ! -f "./mvnw" ]; then
 fi
 log "✓ Maven wrapper found"
 
+save_power() {
+    local reading
+    reading=$(pmset -g batt) || exit 1
+    printf '%s\t%s\n%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$reading" >> "$ROUND_DIR/power.txt" || exit 1
+    if ! printf '%s\n' "$reading" | grep -q "Now drawing from 'AC Power'" ||
+            printf '%s\n' "$reading" | grep -qi 'discharging'; then
+        log " ERROR - $ROUND_LABEL $1 requires AC power; observed $reading"
+        exit 1
+    fi
+    log "Paired $ROUND_LABEL $1 power: $reading"
+}
+
+run_timed() {
+    local phase="$1"
+    shift
+    if [ "$ROUND_LABEL" = D1 ]; then
+        /usr/bin/python3 "$RESOURCES/petclinic_counters.py" "$ROUND_DIR" "$phase" "$@"
+    else
+        "$@"
+    fi
+}
+
+if [ -n "$ROUND_LABEL" ]; then
+    case "$ROUND_LABEL" in
+        S[1-5]|D1) ;;
+        *) log " ERROR - Invalid paired round"; exit 1 ;;
+    esac
+    if [ -n "${JAVA_TOOL_OPTIONS}${_JAVA_OPTIONS}${JDK_JAVA_OPTIONS}${MAVEN_OPTS}${MAVEN_ARGS}${MAVEN_EXT_CLASS_PATH}" ]; then
+        log " ERROR - Unexpected JVM or Maven overrides in paired run"
+        exit 1
+    fi
+    export MAVEN_SKIP_RC=1
+    ROUND_DIR="$LOG_DIR/paired-$ROUND_LABEL"
+    mkdir "$ROUND_DIR" || exit 1
+    pmset -g custom > "$ROUND_DIR/power-settings.txt" || exit 1
+    if ! awk '
+        $2 == "Power:" { ac = ($1 == "AC") }
+        ac && $1 ~ /^(lowpowermode|highpowermode|powermode)$/ && $2 != 0 { exit 1 }
+    ' "$ROUND_DIR/power-settings.txt"; then
+        log " ERROR - Paired run requires automatic AC power mode; see power-settings.txt"
+        exit 1
+    fi
+    save_power before
+fi
+
 log "-- Cleaning previous build"
 # Redirect Maven output to a per-phase log under hobl_data so it is preserved
 # in the results share. Without redirection, stdout goes only to the RPC
 # buffer and is lost on RPC timeout.
 MAVEN_CLEAN_LOG="$LOG_DIR/mac_spring_petclinic_maven_clean.log"
 log "-- Maven clean output: $MAVEN_CLEAN_LOG"
-./mvnw -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
+./mvnw ${ROUND_LABEL:+-V} -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
 check_status "Maven clean"
 
 log "-- spring_petclinic build started"
 
 MAVEN_BUILD_LOG="$LOG_DIR/mac_spring_petclinic_maven_build.log"
 log "-- Maven build output: $MAVEN_BUILD_LOG"
-/usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_build_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic -DskipTests package > "$MAVEN_BUILD_LOG" 2>&1
+run_timed build /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_build_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic -DskipTests package > "$MAVEN_BUILD_LOG" 2>&1
 check_status "Maven package (build)"
 
 # Parse build phase timing
@@ -154,13 +200,24 @@ log "-- spring_petclinic tests started"
 
 MAVEN_TEST_LOG="$LOG_DIR/mac_spring_petclinic_maven_test.log"
 log "-- Maven test output: $MAVEN_TEST_LOG"
-/usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic test > "$MAVEN_TEST_LOG" 2>&1
+run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic test > "$MAVEN_TEST_LOG" 2>&1
 check_status "Maven test"
 
 # Parse test phase timing
 parse_time_output "$LOG_DIR/mac_spring_petclinic_test_time.log" "test"
 
 log "-- spring_petclinic tests completed"
+
+if [ -n "$ROUND_LABEL" ]; then
+    save_power after
+    cp "$MAVEN_CLEAN_LOG" "$ROUND_DIR/maven-clean.log" || exit 1
+    cp "$MAVEN_BUILD_LOG" "$ROUND_DIR/maven-package.log" || exit 1
+    cp "$MAVEN_TEST_LOG" "$ROUND_DIR/maven-test.log" || exit 1
+    ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic org.jacoco:jacoco-maven-plugin:0.8.16:report > "$ROUND_DIR/jacoco-report.log" 2>&1
+    check_status "Offline JaCoCo reporting"
+    "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$ROUND_DIR" "$build_real" "$test_real" >> "$LOG_FILE" 2>&1
+    check_status "Paired evidence"
+fi
 
 # ============================================================================
 # Calculate scenario_runtime and save metrics
@@ -189,6 +246,11 @@ test_user,$test_user
 test_sys,$test_sys
 test_cputime,$test_cputime
 EOF
+
+if [ -n "$ROUND_LABEL" ]; then
+    printf 'build_time,%s\ntest_time,%s\n' "$build_real" "$test_real" >> "$METRICS_FILE" || exit 1
+    log "PAIRED VALID $ROUND_LABEL"
+fi
 
 log "✓ Metrics saved to: $METRICS_FILE"
 
