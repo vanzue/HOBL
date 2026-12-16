@@ -113,7 +113,7 @@ function Save-BaselineState([string]$schemeGuid, [string]$overlayGuid, [string]$
     return $saved
 }
 
-function Restore-BaselineState([hashtable]$saved) {
+function Restore-BaselineState([System.Collections.IDictionary]$saved) {
     $schemeGuid = $saved.schemeGuid
     $overlayGuid = $saved.overlayGuid
     foreach ($kv in $saved.schemeOrig.GetEnumerator()) {
@@ -129,9 +129,9 @@ function Restore-BaselineState([hashtable]$saved) {
                 $ovRegKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$overlayGuid\$subProc\$guid"
                 if (Test-Path -LiteralPath $ovRegKey) {
                     Remove-ItemProperty -LiteralPath $ovRegKey -Name 'ACSettingIndex' -ErrorAction SilentlyContinue
-                    $remProps = (Get-ItemProperty -LiteralPath $ovRegKey -ErrorAction SilentlyContinue).PSObject.Properties |
+                    $remProps = @(Get-ItemProperty -LiteralPath $ovRegKey -ErrorAction SilentlyContinue | ForEach-Object { $_.PSObject.Properties }) |
                         Where-Object { $_.Name -notin @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider') }
-                    if (-not $remProps -and ((Get-ChildItem -LiteralPath $ovRegKey -ErrorAction SilentlyContinue).Count -eq 0)) {
+                    if (-not $remProps -and (@(Get-ChildItem -LiteralPath $ovRegKey -ErrorAction SilentlyContinue).Count -eq 0)) {
                         Remove-Item -LiteralPath $ovRegKey -ErrorAction SilentlyContinue
                     }
                 }
@@ -154,7 +154,7 @@ function Restore-BaselineState([hashtable]$saved) {
     }
 }
 
-function Apply-PpmOverlay([hashtable]$saved, [hashtable]$overrides, [string]$armDir) {
+function Apply-PpmOverlay([System.Collections.IDictionary]$saved, [System.Collections.IDictionary]$overrides, [string]$armDir) {
     $schemeGuid = $saved.schemeGuid
     $overlayGuid = $saved.overlayGuid
     $applied = [ordered]@{}
@@ -179,10 +179,12 @@ function Apply-PpmOverlay([hashtable]$saved, [hashtable]$overrides, [string]$arm
         $guid = $allKnobs[$kv.Key]
         if ($guid -and $applied[$kv.Key] -is [hashtable]) {
             $applied[$kv.Key]['effective_after'] = Get-HiddenAcValue $schemeGuid $guid
+            $applied[$kv.Key]['overlay_effective_after'] = Get-HiddenAcValue $overlayGuid $guid
         }
     }
     $applied | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $armDir 'ppm_applied.json')
     (Invoke-PowerCfg @('/qh', $schemeGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $armDir 'ppm_effective.txt')
+    (Invoke-PowerCfg @('/qh', $overlayGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $armDir 'ppm_overlay_effective.txt')
 }
 
 # 1. Discover MSVC ARM64 toolchain via vswhere.exe
@@ -266,7 +268,7 @@ try {
         $armDir = Join-Path $OutDir $armName
         New-Item -ItemType Directory -Force -Path $armDir | Out-Null
         Write-Host "=== Running $armName (mode=$mode cpus=$cpus qos=$qos prio=$prio) ==="
-        & $exePath $armDir --arm $armName --mode $mode --cpus $cpus --qos $qos --priority $prio
+        & $exePath $armDir --arm $armName --mode $mode --cpus $cpus --qos $qos --priority $prio | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw " ERROR - core_freq_sweep.exe failed on $armName (exit $LASTEXITCODE)"
         }
@@ -319,9 +321,8 @@ try {
         PROCTHROTTLEMIN2 = 100
         PERFAUTONOMOUS   = 1
     }
-    $arm4bKnobs = $arm4aKnobs + @{
-        PERFAUTONOMOUS = 0
-    }
+    $arm4bKnobs = $arm4aKnobs.Clone()
+    $arm4bKnobs['PERFAUTONOMOUS'] = 0
 
     # Arm 0: Baseline (default AC + Best Performance, reproduces Plan 20311)
     $d0 = Run-Sweep 'arm0_baseline' 'full' 'pcores' 'default' 'high'
