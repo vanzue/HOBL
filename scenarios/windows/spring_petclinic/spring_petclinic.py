@@ -23,6 +23,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'foreground', '0')
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
+    Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
 
@@ -31,6 +32,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        unlock = Params.get(self.module, 'core_freq_unlock').strip()
+        if unlock not in ('0', '1'):
+            raise ValueError('core_freq_unlock must be 0 or 1')
+        self.core_freq_unlock = unlock == '1'
         foreground = Params.get(self.module, 'foreground').strip().lower()
         if foreground not in ('0', '1', 'false', 'true'):
             raise ValueError('foreground must be 0/1 or false/true')
@@ -52,6 +57,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if paired not in ('0', '1'):
             raise ValueError('paired_ac must be 0 or 1')
         self.paired_ac = paired == '1'
+        if self.core_freq_unlock:
+            if self.paired_ac or self.concurrency_trace:
+                raise ValueError('core_freq_unlock cannot be combined with paired_ac or concurrency_trace')
+            self.drive_arg = ''
+            self.target = f"{self.dut_exec_path}\\{self.resources}"
+            self._remote_make_dir(self.target, False)
+            for name in ('core_freq_kernels.asm', 'core_freq_sweep.c', 'core_freq_ppm.wprp', 'core_freq_unlock.ps1'):
+                self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
+                             self.target, check_modified=False)
+            return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
                     or self.loops != ('1' if self.concurrency_trace else '5')):
@@ -143,6 +158,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.core_freq_unlock:
+            logging.info("Running ARM64 core frequency unlock matrix (6 arms + Kernel-Processor-Power ETW)")
+            self._call(["pwsh", f'-NoProfile -File "{self.target}\\core_freq_unlock.ps1"'],
+                       fail_on_exception=False, expected_exit_code="0", timeout=900)
+            return
         start_time = datetime.now().astimezone().isoformat()
         for loop in range(1, int(self.loops) + 1):
             logging.info(f"Running loop {loop}")

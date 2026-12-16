@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <EventCollector Id="CoreFreqPpmEvents" Name="CoreFreqUnlockPPM">
+      <BufferSize Value="1024"/>
+      <Buffers Value="64"/>
+    </EventCollector>
+    <EventProvider Id="CoreFreqKernelProcPower" Name="Microsoft-Windows-Kernel-Processor-Power" Level="6" NonPagedMemory="true">
+      <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
+      <CaptureStateOnSave><Keyword Value="0xFFFFFFFF"/></CaptureStateOnSave>
+    </EventProvider>
+    <EventProvider Id="CoreFreqKernelPower" Name="Microsoft-Windows-Kernel-Power" Level="6" NonPagedMemory="true">
+      <Keywords><Keyword Value="0xFFFFFFFF"/></Keywords>
+      <CaptureStateOnSave><Keyword Value="0xFFFFFFFF"/></CaptureStateOnSave>
+    </EventProvider>
+    <Profile Id="PpmOnly.Verbose.File" Name="PpmOnly" Description="Kernel-Processor-Power and Kernel-Power events for core frequency unlock matrix" LoggingMode="File" DetailLevel="Verbose" Default="true">
+      <Collectors>
+        <EventCollectorId Value="CoreFreqPpmEvents">
+          <EventProviders>
+            <EventProviderId Value="CoreFreqKernelProcPower"/>
+            <EventProviderId Value="CoreFreqKernelPower"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

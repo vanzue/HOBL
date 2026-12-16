@@ -10,7 +10,7 @@ class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
-                      paired_ac='0', concurrency_trace='0', trace_filemode='1')
+                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -31,6 +31,7 @@ class VolumePrepTests(unittest.TestCase):
         s.createPrepStatusControlFile = lambda suffix: self.prepared.add(s.module + suffix)
         s._check_remote_file_exists = Mock(return_value=True)
         s._copy_data_from_remote = Mock()
+        s._remote_make_dir = Mock()
         s._upload = Mock()
         return s
 
@@ -187,3 +188,27 @@ class VolumePrepTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'exit code 1'):
             self.scenario.setUp()
         self.assertFalse(self.prepared)
+
+    def test_core_freq_unlock_skips_prep_uploads_four_files_and_runs_script(self):
+        s = self._make_scenario(core_freq_unlock='1', workspace_drive='', workspace_filesystem='')
+        s.setUp()
+        self.assertFalse(self.prepared)
+        s._remote_make_dir.assert_called_once_with('bin\\spring_petclinic_resources', False)
+        uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+        self.assertEqual(uploaded, {'core_freq_kernels.asm', 'core_freq_sweep.c',
+                                    'core_freq_ppm.wprp', 'core_freq_unlock.ps1'})
+        s._call.assert_not_called()
+        s.runTest()
+        s._call.assert_called_once()
+        cmd = s._call.call_args.args[0]
+        self.assertEqual(cmd[0], 'pwsh')
+        self.assertIn('core_freq_unlock.ps1', cmd[1])
+        self.assertEqual(s._call.call_args.kwargs.get('expected_exit_code'), '0')
+
+    def test_core_freq_unlock_rejects_invalid_or_conflicting_flags(self):
+        with self.assertRaisesRegex(ValueError, 'core_freq_unlock'):
+            self._make_scenario(core_freq_unlock='yes').setUp()
+        for opts in ({'paired_ac': '1'}, {'concurrency_trace': '1', 'foreground': '1'}):
+            with self.subTest(opts=opts):
+                with self.assertRaisesRegex(ValueError, 'core_freq_unlock'):
+                    self._make_scenario(core_freq_unlock='1', **opts).setUp()
