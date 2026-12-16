@@ -12,9 +12,10 @@ class Tool(Scenario):
     '''
     Opt-in Windows PPM tool (global:tools=+ppm_core_parking_epp_sched).
     Temporarily adjusts AC core parking minimum cores (CPMINCORES/CPMINCORES1),
-    energy performance preference (PERFEPP/PERFEPP1), and heterogeneous
-    scheduling policy (SCHEDPOLICY/SHORTSCHEDPOLICY), then restores original
-    values on test end/cleanup.
+    energy performance preference (PERFEPP/PERFEPP1), minimum processor state
+    (PROCTHROTTLEMIN/1/2 = 100), and heterogeneous scheduling policy
+    (SCHEDPOLICY/SHORTSCHEDPOLICY), then restores original values on test
+    end/cleanup.
     '''
     module = __module__.split('.')[-1]
 

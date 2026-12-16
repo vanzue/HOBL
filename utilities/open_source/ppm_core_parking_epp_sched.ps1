@@ -23,6 +23,9 @@ $targets = @(
     @{ Name = 'CPMINCORES1';      Guid = '0cc5b647-c1df-4637-891a-dec35c318584'; Value = $CpMinCores  },
     @{ Name = 'PERFEPP';          Guid = '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'; Value = $Epp         },
     @{ Name = 'PERFEPP1';         Guid = '36687f9e-e3a5-4dbf-b1dc-15eb381c6864'; Value = $Epp         },
+    @{ Name = 'PROCTHROTTLEMIN';  Guid = '893dee8e-2bef-41e0-89c6-b55d0929964c'; Value = 100          },
+    @{ Name = 'PROCTHROTTLEMIN1'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964d'; Value = 100          },
+    @{ Name = 'PROCTHROTTLEMIN2'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964e'; Value = 100          },
     @{ Name = 'SCHEDPOLICY';      Guid = '93b8b6dc-0698-4d1c-9ee4-0644e900c85d'; Value = $SchedPolicy },
     @{ Name = 'SHORTSCHEDPOLICY'; Guid = 'bae08b81-2d5e-4688-ad6a-132433566544'; Value = $SchedPolicy }
 )
@@ -105,16 +108,25 @@ if ($Action -eq 'Apply') {
     $activeLine = ($activeRes.Output | Out-String)
     $schemeGuid = if ($activeLine -match '([0-9a-fA-F-]{36})') { $Matches[1] } else { 'SCHEME_CURRENT' }
 
+    $overlayGuid = $bestPerfOverlay
+    try {
+        $reg = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -Name 'ActiveOverlayAcPowerScheme' -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ActiveOverlayAcPowerScheme -and $reg.ActiveOverlayAcPowerScheme -ne '00000000-0000-0000-0000-000000000000') {
+            $overlayGuid = $reg.ActiveOverlayAcPowerScheme.Trim('{}')
+        }
+    } catch {}
+
     (Invoke-PowerCfg @('/qh', $schemeGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'ppm_before.txt')
     $parkBefore = [HoblCpuSetProbe]::DumpParked()
     $parkBefore | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'parked_before.txt')
-    Write-Host "PPM BEFORE ($schemeGuid): $($parkBefore.Split("`n")[0])"
+    Write-Host "PPM BEFORE ($schemeGuid, overlay=$overlayGuid): $($parkBefore.Split("`n")[0])"
 
     $saved = @{
         schemeGuid      = $schemeGuid
         effectiveOrig   = @{}
+        overlayOrig     = @{}
         overlayApplied  = $true
-        overlayGuid     = $bestPerfOverlay
+        overlayGuid     = $overlayGuid
     }
 
     $toApply = @()
@@ -125,6 +137,10 @@ if ($Action -eq 'Apply') {
             continue
         }
         $saved.effectiveOrig[$t.Guid] = $orig
+        $ovOrig = Get-HiddenAcValue $overlayGuid $t.Guid
+        if ($null -ne $ovOrig) {
+            $saved.overlayOrig[$t.Guid] = $ovOrig
+        }
         $toApply += $t
     }
 
@@ -137,16 +153,27 @@ if ($Action -eq 'Apply') {
             Write-Host " ERROR - Failed to set $($t.Name) on scheme $schemeGuid"
             exit 1
         }
-        # Also apply to the Windows 11 Best Performance overlay so it does not override scheme values
-        Invoke-PowerCfg @('/setacvalueindex', $bestPerfOverlay, $subProc, $t.Guid, "$($t.Value)") | Out-Null
+        # Also apply to the active Windows 11 power mode overlay so it does not override scheme values
+        Invoke-PowerCfg @('/setacvalueindex', $overlayGuid, $subProc, $t.Guid, "$($t.Value)") | Out-Null
     }
     Invoke-PowerCfg @('/setactive', $schemeGuid) | Out-Null
     Start-Sleep -Seconds 2
 
     (Invoke-PowerCfg @('/qh', $schemeGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'ppm_after.txt')
+    (Invoke-PowerCfg @('/qh', $overlayGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'ppm_overlay_after.txt')
+    $appliedSummary = @()
+    foreach ($t in $toApply) {
+        $eff = Get-HiddenAcValue $schemeGuid $t.Guid
+        $ovEff = Get-HiddenAcValue $overlayGuid $t.Guid
+        $appliedSummary += "$($t.Name)=$eff(ov=$ovEff)"
+        if ($eff -ne $t.Value) {
+            Write-Host " ERROR - PPM setting $($t.Name) ($($t.Guid)) did not take effect: expected $($t.Value), effective=$eff, overlay=$ovEff"
+            exit 1
+        }
+    }
     $parkFinal = [HoblCpuSetProbe]::DumpParked()
     $parkFinal | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'parked_after.txt')
-    Write-Host "PPM FINAL: $($parkFinal.Split("`n")[0])"
+    Write-Host "PPM FINAL: $($parkFinal.Split("`n")[0]) | $($appliedSummary -join ', ')"
 } elseif ($Action -eq 'Restore') {
     if (-not (Test-Path -LiteralPath $stateFile)) {
         Write-Host "No saved PPM state to restore."
@@ -160,7 +187,11 @@ if ($Action -eq 'Apply') {
         if ($null -ne $p.Value) {
             Invoke-PowerCfg @('/setacvalueindex', $schemeGuid, $subProc, $p.Name, "$([int]$p.Value)") | Out-Null
             if ($saved.overlayApplied) {
-                Invoke-PowerCfg @('/setacvalueindex', $overlayGuid, $subProc, $p.Name, "$([int]$p.Value)") | Out-Null
+                $ovVal = $p.Value
+                if ($saved.PSObject.Properties['overlayOrig'] -and $saved.overlayOrig -and $saved.overlayOrig.PSObject.Properties[$p.Name] -and $null -ne $saved.overlayOrig.$($p.Name)) {
+                    $ovVal = $saved.overlayOrig.$($p.Name)
+                }
+                Invoke-PowerCfg @('/setacvalueindex', $overlayGuid, $subProc, $p.Name, "$([int]$ovVal)") | Out-Null
             }
         }
     }
@@ -168,6 +199,7 @@ if ($Action -eq 'Apply') {
     Start-Sleep -Seconds 1
 
     (Invoke-PowerCfg @('/qh', $schemeGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'ppm_restored.txt')
+    (Invoke-PowerCfg @('/qh', $overlayGuid, $subProc)).Output | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'ppm_overlay_restored.txt')
     $parkRestored = [HoblCpuSetProbe]::DumpParked()
     $parkRestored | Set-Content -Encoding utf8 -LiteralPath (Join-Path $dataDir 'parked_restored.txt')
     Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
