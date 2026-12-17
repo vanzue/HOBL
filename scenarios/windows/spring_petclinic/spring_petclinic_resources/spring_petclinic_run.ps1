@@ -66,8 +66,8 @@ function Write-RunPhaseMarker {
 
 if ($pairedRound) {
     $ErrorActionPreference = 'Stop'
-    if (!$foregroundMonitor -or ($traceRun -and $pairedRound -ne 1)) {
-        throw ' ERROR - Paired runs require foreground monitoring and a separate single diagnostic loop'
+    if (!$foregroundMonitor -or ($traceRun -and $pairedRound -notin 1, 2)) {
+        throw ' ERROR - Paired runs require foreground monitoring and diagnostic loop 1 or 2'
     }
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
         if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
@@ -234,7 +234,7 @@ if ($recordEtl) {
     if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-before.txt").Trim() -ne 'No PMC profile sources are being used.') {
         throw ' ERROR - Cannot establish exclusive PMC availability; no session cancelled'
     }
-    Invoke-PairedWpr @('-start', "${profile}!Paired.Verbose", '-filemode', '-instancename', $instance) 'wpr-start'
+    Invoke-PairedWpr @('-start', "${profile}!Trace.Verbose", '-filemode', '-instancename', $instance) 'wpr-start'
 }
 try {
     if ($recordEtl) {

@@ -69,8 +69,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or self.loops != ('1' if self.concurrency_trace else '5')):
-                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1 separate diagnostic loop')
+                    or self.loops not in (('1', '2') if self.concurrency_trace else ('5',))):
+                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
             tools = set(Params.get('global', 'tools').split())
@@ -171,7 +171,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
                 if self.paired_ac:
                     cmd += ' -pairedAC 1'
-                if self.concurrency_trace:
+                if self.concurrency_trace and (not self.paired_ac or loop == int(self.loops)):
                     cmd += ' -concurrencyTrace 1'
             output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
             if self.foreground and (not isinstance(output, str) or

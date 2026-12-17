@@ -133,6 +133,20 @@ class VolumePrepTests(unittest.TestCase):
                     self.assertIn('-pairedAC 1', call.args[0][1])
                     self.assertEqual('-concurrencyTrace 1' in call.args[0][1], trace == '1')
 
+    def test_paired_diagnostic_two_loops_traces_only_second_loop(self):
+        s = self._paired(loops='2', concurrency_trace='1')
+        with patch.object(type(s).__base__, 'setUp',
+                          lambda _: self.assertEqual(self.providers['trace_providers'], '')):
+            s.setUp()
+        s._call = Mock(side_effect=['FOREGROUND VALID loop=1', 'FOREGROUND VALID loop=2'])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        loop1_cmd = s._call.call_args_list[0].args[0][1]
+        loop2_cmd = s._call.call_args_list[1].args[0][1]
+        self.assertIn('-loop 1 -pairedAC 1', loop1_cmd)
+        self.assertNotIn('-concurrencyTrace 1', loop1_cmd)
+        self.assertIn('-loop 2 -pairedAC 1 -concurrencyTrace 1', loop2_cmd)
+
     def test_rejects_contaminated_paired_plans_before_prep(self):
         for options in ({'concurrency_trace': '1'}, {'iterations': '2'}, {'attempts': '2'}, {'foreground': '0'},
                         {'tools': 'power_light power_mode ppm_core_parking_epp_sched'}, {'epp': '10'}):
