@@ -10,7 +10,8 @@ class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
-                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', affinity_mask='', trace_filemode='1')
+                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
+                      trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -252,3 +253,26 @@ class VolumePrepTests(unittest.TestCase):
     def test_run_script_has_no_hardcoded_compiler_thread_priority(self):
         run_ps1 = (Path(__file__).resolve().parents[1] / 'spring_petclinic_resources' / 'spring_petclinic_run.ps1').read_text(encoding='utf-8')
         self.assertNotIn('CompilerThreadPriority', run_ps1)
+
+    def test_thread_pin_normalizes_uploads_agent_and_forwards_arg(self):
+        for raw, expected in (('19:0x7ffff', '19:0x7FFFF'), ('19:783e0', '19:0x783E0')):
+            with self.subTest(raw=raw):
+                s = self._paired(loops='5', concurrency_trace='0', thread_pin=raw)
+                s.setUp()
+                uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+                self.assertIn('PetClinicPinAgent.java', uploaded)
+                s._call = Mock(side_effect=[f'FOREGROUND VALID loop={n}' for n in range(1, 6)])
+                s.runTest()
+                for call in s._call.call_args_list:
+                    self.assertIn(f' -threadPin {expected}', call.args[0][1])
+                    self.assertNotIn('-affinityMask', call.args[0][1])
+
+    def test_thread_pin_rejects_invalid_overlapping_or_conflicting_flags(self):
+        for bad in ('19', '19:0x0', '64:0x1', '19:0x80000', '19:0xFFFFF', 'abc:0x1', '19:0x7FFFF;calc'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'thread_pin'):
+                    self._make_scenario(thread_pin=bad).setUp()
+        with self.assertRaisesRegex(ValueError, 'mutually exclusive'):
+            self._make_scenario(affinity_mask='0xF8000', thread_pin='19:0x7FFFF').setUp()
+        with self.assertRaisesRegex(ValueError, 'core_freq_unlock'):
+            self._make_scenario(core_freq_unlock='1', thread_pin='19:0x7FFFF').setUp()

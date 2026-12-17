@@ -27,6 +27,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
     Params.setDefault(module, 'affinity_mask', '')
+    Params.setDefault(module, 'thread_pin', '')
 
 
     def setUp(self):
@@ -46,6 +47,20 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 raise ValueError('affinity_mask must be a non-zero hex bitmask, e.g. 0xF8000')
             affinity_mask = f'0x{mask_value:X}'
         self.affinity_arg = f' -affinityMask {affinity_mask}' if affinity_mask else ''
+        thread_pin = Params.get(self.module, 'thread_pin').strip()
+        if thread_pin:
+            m = re.fullmatch(r'(\d{1,2}):(?:0[xX])?([0-9a-fA-F]{1,16})', thread_pin)
+            if not m:
+                raise ValueError('thread_pin must be <mainCore>:<otherHexMask>, e.g. 19:0x7FFFF')
+            main_core = int(m[1])
+            other_mask = int(m[2], 16)
+            if main_core >= 64 or other_mask <= 0 or (other_mask & (1 << main_core)):
+                raise ValueError('thread_pin requires 0<=mainCore<64 and non-zero otherMask disjoint from mainCore')
+            thread_pin = f'{main_core}:0x{other_mask:X}'
+        if affinity_mask and thread_pin:
+            raise ValueError('affinity_mask and thread_pin are mutually exclusive')
+        self.thread_pin = thread_pin
+        self.thread_pin_arg = f' -threadPin {thread_pin}' if thread_pin else ''
         foreground = Params.get(self.module, 'foreground').strip().lower()
         if foreground not in ('0', '1', 'false', 'true'):
             raise ValueError('foreground must be 0/1 or false/true')
@@ -68,8 +83,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('paired_ac must be 0 or 1')
         self.paired_ac = paired == '1'
         if self.core_freq_unlock:
-            if self.paired_ac or self.concurrency_trace or affinity_mask:
-                raise ValueError('core_freq_unlock cannot be combined with paired_ac, concurrency_trace or affinity_mask')
+            if self.paired_ac or self.concurrency_trace or affinity_mask or thread_pin:
+                raise ValueError('core_freq_unlock cannot be combined with paired_ac, concurrency_trace, affinity_mask or thread_pin')
             self.drive_arg = ''
             self.target = f"{self.dut_exec_path}\\{self.resources}"
             self._remote_make_dir(self.target, False)
@@ -142,7 +157,13 @@ class SpringPetClinic(core.app_scenario.Scenario):
             files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
             if self.concurrency_trace:
                 files.append('concurrency.jfc')
+            if self.thread_pin:
+                files.append('PetClinicPinAgent.java')
             for name in files:
+                self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
+                             self.target, check_modified=False)
+        elif self.thread_pin:
+            for name in ('spring_petclinic_run.ps1', 'PetClinicPinAgent.java'):
                 self._upload(f"scenarios\\windows\\{self.module}\\{self.resources}\\{name}",
                              self.target, check_modified=False)
 
@@ -183,7 +204,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     cmd += ' -pairedAC 1'
                 if self.concurrency_trace and (not self.paired_ac or loop == int(self.loops)):
                     cmd += ' -concurrencyTrace 1'
-            output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}{self.affinity_arg}"], fail_on_exception=False)
+            output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}{self.affinity_arg}{self.thread_pin_arg}"], fail_on_exception=False)
             if self.foreground and (not isinstance(output, str) or
                                     f'FOREGROUND VALID loop={loop}' not in output.splitlines()):
                 raise RuntimeError(f'Missing foreground confirmation for loop {loop}')

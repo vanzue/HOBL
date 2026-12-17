@@ -10,8 +10,14 @@ param(
     [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
     [ValidateRange(0, 5)][int]$pairedRound = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
+    [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [object]$foregroundMonitor
 )
+
+if ($affinityMask -and $threadPin) {
+    Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
+    Exit 1
+}
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 
@@ -222,7 +228,63 @@ check($lastexitcode)
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
-$baseOptions = $env:JAVA_TOOL_OPTIONS
+$origJavaToolOptions = $env:JAVA_TOOL_OPTIONS
+$baseOptions = $origJavaToolOptions
+$pinJar = $null
+$pinMainCore = -1
+$pinMainMask = [uint64]0
+$pinOtherMask = [uint64]0
+$pinCombinedMask = [uint64]0
+if ($threadPin) {
+    $pinParts = $threadPin.Split(':', 2)
+    $pinMainCore = [int]$pinParts[0]
+    $pinOtherMask = [Convert]::ToUInt64($pinParts[1], 16)
+    if ($pinMainCore -lt 0 -or $pinMainCore -ge 64) {
+        throw " ERROR - Invalid threadPin mainCore: $pinMainCore"
+    }
+    $pinMainMask = ([uint64]1) -shl $pinMainCore
+    if ($pinOtherMask -eq 0 -or (($pinOtherMask -band $pinMainMask) -ne 0)) {
+        throw (" ERROR - Invalid threadPin {0}: otherMask must be non-zero and disjoint from core {1}" -f $threadPin, $pinMainCore)
+    }
+    $pinCombinedMask = $pinMainMask -bor $pinOtherMask
+    $pinSrc = Join-Path $PSScriptRoot 'PetClinicPinAgent.java'
+    if (!(Test-Path -LiteralPath $pinSrc -PathType Leaf)) {
+        throw " ERROR - Missing thread pin agent source: $pinSrc"
+    }
+    $pinDir = Join-Path "$scriptDrive\hobl_data" 'pin-agent'
+    if (!(Test-Path -LiteralPath $pinDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $pinDir -Force | Out-Null
+    }
+    $pinJar = Join-Path $pinDir 'PetClinicPinAgent.jar'
+    $pinStampFile = Join-Path $pinDir 'PetClinicPinAgent.stamp'
+    $pinStamp = "$((Get-FileHash -LiteralPath $pinSrc -Algorithm SHA256).Hash)|$javaHome"
+    $cachedStamp = if (Test-Path -LiteralPath $pinStampFile -PathType Leaf) {
+        (Get-Content -LiteralPath $pinStampFile -Raw).Trim()
+    } else { '' }
+    if (!(Test-Path -LiteralPath $pinJar -PathType Leaf) -or $cachedStamp -ne $pinStamp) {
+        $pinClasses = Join-Path $pinDir 'classes'
+        if (Test-Path -LiteralPath $pinClasses) { Remove-Item -LiteralPath $pinClasses -Recurse -Force }
+        New-Item -ItemType Directory -Path $pinClasses -Force | Out-Null
+        $javacOut = & "$javaHome\bin\javac.exe" -d $pinClasses $pinSrc 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $javacOut | ForEach-Object { "$_" | log }
+            throw " ERROR - Failed to compile PetClinicPinAgent.java"
+        }
+        $manifestPath = Join-Path $pinDir 'MANIFEST.MF'
+        [IO.File]::WriteAllText(
+            $manifestPath,
+            "Manifest-Version: 1.0`r`nPremain-Class: PetClinicPinAgent`r`nEnable-Native-Access: ALL-UNNAMED`r`n",
+            [Text.UTF8Encoding]::new($false)
+        )
+        $jarOut = & "$javaHome\bin\jar.exe" cfm $pinJar $manifestPath -C $pinClasses . 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $jarOut | ForEach-Object { "$_" | log }
+            throw " ERROR - Failed to package PetClinicPinAgent.jar"
+        }
+        Set-Content -LiteralPath $pinStampFile -Value $pinStamp -Encoding ascii
+        "-- Compiled PetClinicPinAgent.jar: $pinJar" | log
+    }
+}
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
     $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
@@ -264,6 +326,47 @@ try {
                 "requested=$affinityMask"
                 ("original=0x{0:X}" -f $origMaskLong)
                 ("applied=0x{0:X}" -f $appliedAffinity)
+                "cpu_count=$cpuCount"
+            ) | Set-Content -LiteralPath "$pairedDir\affinity.txt"
+        }
+    } elseif ($threadPin) {
+        $selfProc = [System.Diagnostics.Process]::GetCurrentProcess()
+        $currentAffinity = $selfProc.ProcessorAffinity
+        $origMaskU64 = [uint64]$currentAffinity.ToInt64()
+        if (($pinCombinedMask -band $origMaskU64) -ne $pinCombinedMask) {
+            throw (" ERROR - Requested threadPin combined mask 0x{0:X} is not a subset of process affinity 0x{1:X}" -f $pinCombinedMask, $origMaskU64)
+        }
+        $appliedU64 = $origMaskU64
+        if ($pinCombinedMask -ne $origMaskU64) {
+            $selfProc.ProcessorAffinity = [IntPtr]([int64]$pinCombinedMask)
+            $origAffinity = $currentAffinity
+            $appliedU64 = [uint64]$selfProc.ProcessorAffinity.ToInt64()
+            if ($appliedU64 -ne $pinCombinedMask) {
+                throw (" ERROR - Failed to apply threadPin process mask 0x{0:X}; observed 0x{1:X}" -f $pinCombinedMask, $appliedU64)
+            }
+        }
+        $cpuCount = 0
+        $bits = $appliedU64
+        while ($bits -ne 0) { $bits = $bits -band ($bits - 1); $cpuCount++ }
+        $pinAgentArg = if ($pairedRound) {
+            ("{0}:0x{1:X}:{2}" -f $pinMainCore, $pinOtherMask, $pairedDir)
+        } else {
+            ("{0}:0x{1:X}" -f $pinMainCore, $pinOtherMask)
+        }
+        $pinJvmArg = "--enable-native-access=ALL-UNNAMED -javaagent:$pinJar=$pinAgentArg"
+        $baseOptions = "$baseOptions $pinJvmArg".Trim()
+        $env:JAVA_TOOL_OPTIONS = $baseOptions
+        ("-- Applied threadPin: main=CPU{0} (0x{1:X}) other=0x{2:X} process=0x{3:X} ({4} CPUs, original=0x{5:X})" -f `
+            $pinMainCore, $pinMainMask, $pinOtherMask, $appliedU64, $cpuCount, $origMaskU64) | log
+        if ($pairedRound) {
+            @(
+                "mode=thread_pin"
+                "requested=$threadPin"
+                "main_core=$pinMainCore"
+                ("main_mask=0x{0:X}" -f $pinMainMask)
+                ("other_mask=0x{0:X}" -f $pinOtherMask)
+                ("original=0x{0:X}" -f $origMaskU64)
+                ("applied=0x{0:X}" -f $appliedU64)
                 "cpu_count=$cpuCount"
             ) | Set-Content -LiteralPath "$pairedDir\affinity.txt"
         }
@@ -314,12 +417,32 @@ try {
             ("restored=0x{0:X}" -f $restoredAffinity) | Add-Content -LiteralPath "$pairedDir\affinity.txt"
         }
     }
-    if ($traceRun) { $env:JAVA_TOOL_OPTIONS = $baseOptions }
+    if ($traceRun -or $threadPin) { $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions }
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
         Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
         if (!(Get-Item -LiteralPath $etl).Length) { throw " ERROR - Empty ETL: $etl" }
     }
+}
+if ($threadPin -and $pairedRound) {
+    $pinLogs = @(Get-ChildItem -LiteralPath $pairedDir -Filter 'thread-pin-*.txt' -File)
+    if ($pinLogs.Count -lt 3) {
+        throw " ERROR - Expected at least 3 thread-pin evidence files (package, test, fork) in $pairedDir; found $($pinLogs.Count)"
+    }
+    $expectedOther = "0x{0:X}" -f $pinOtherMask
+    foreach ($pinLog in $pinLogs) {
+        $kv = @{}
+        foreach ($line in (Get-Content -LiteralPath $pinLog.FullName)) {
+            $eq = $line.IndexOf('=')
+            if ($eq -gt 0) { $kv[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+        }
+        if ($kv['main_core'] -ne "$pinMainCore" -or $kv['cpu_after'] -ne "$pinMainCore" -or
+            $kv['other_mask'] -ne $expectedOther -or $kv['main_priority_ok'] -ne 'true' -or
+            ([int]$kv['initial_evicted']) -lt 1) {
+            throw " ERROR - Invalid thread-pin evidence in $($pinLog.FullName)"
+        }
+    }
+    "-- Verified $($pinLogs.Count) pinned JVMs in $pairedDir (main=CPU$pinMainCore, other=$expectedOther)" | log
 }
 Write-RunPhaseMarker "phase.run_results.start"
 if ($traceRun -and !$pairedRound) {
