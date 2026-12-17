@@ -9,6 +9,7 @@ param(
     [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
     [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
     [ValidateRange(0, 5)][int]$pairedRound = 0,
+    [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [object]$foregroundMonitor
 )
 
@@ -221,9 +222,6 @@ check($lastexitcode)
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
-$origJavaToolOptions = $env:JAVA_TOOL_OPTIONS
-$env:JAVA_TOOL_OPTIONS = "$origJavaToolOptions -XX:CompilerThreadPriority=-2".Trim()
-"-- Hardcoded JVM priority override: JAVA_TOOL_OPTIONS=$($env:JAVA_TOOL_OPTIONS)" | log
 $baseOptions = $env:JAVA_TOOL_OPTIONS
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
@@ -236,10 +234,39 @@ if ($recordEtl) {
     }
     Invoke-PairedWpr @('-start', "${profile}!Trace.Verbose", '-filemode', '-instancename', $instance) 'wpr-start'
 }
+$origAffinity = $null
 try {
     if ($recordEtl) {
         Confirm-PairedCounters 'start'
         Write-RunPhaseMarker "trace.$traceRun"
+    }
+    if ($affinityMask) {
+        $parsedMask = [Convert]::ToInt64($affinityMask, 16)
+        if ($parsedMask -le 0) { throw " ERROR - Invalid affinityMask: $affinityMask" }
+        $selfProc = [System.Diagnostics.Process]::GetCurrentProcess()
+        $currentAffinity = $selfProc.ProcessorAffinity
+        $origMaskLong = $currentAffinity.ToInt64()
+        if (($parsedMask -band $origMaskLong) -ne $parsedMask) {
+            throw (" ERROR - Requested affinityMask 0x{0:X} is not a subset of process affinity 0x{1:X}" -f $parsedMask, $origMaskLong)
+        }
+        $selfProc.ProcessorAffinity = [IntPtr]$parsedMask
+        $origAffinity = $currentAffinity
+        $appliedAffinity = $selfProc.ProcessorAffinity.ToInt64()
+        if ($appliedAffinity -ne $parsedMask) {
+            throw (" ERROR - Failed to apply affinityMask 0x{0:X}; observed 0x{1:X}" -f $parsedMask, $appliedAffinity)
+        }
+        $cpuCount = 0
+        $bits = [uint64]$appliedAffinity
+        while ($bits -ne 0) { $bits = $bits -band ($bits - 1); $cpuCount++ }
+        ("-- Applied process affinity mask: 0x{0:X} ({1} CPUs, original: 0x{2:X})" -f $appliedAffinity, $cpuCount, $origMaskLong) | log
+        if ($pairedRound) {
+            @(
+                "requested=$affinityMask"
+                ("original=0x{0:X}" -f $origMaskLong)
+                ("applied=0x{0:X}" -f $appliedAffinity)
+                "cpu_count=$cpuCount"
+            ) | Set-Content -LiteralPath "$pairedDir\affinity.txt"
+        }
     }
     if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
     if ($traceRun) { Set-PhaseRecording 'build' }
@@ -278,7 +305,16 @@ try {
     if ($pairedRound) { Save-PairedPower 'after' }
     if ($recordEtl) { Confirm-PairedCounters 'end' }
 } finally {
-    $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions
+    if ($null -ne $origAffinity) {
+        $selfProc = [System.Diagnostics.Process]::GetCurrentProcess()
+        $selfProc.ProcessorAffinity = $origAffinity
+        $restoredAffinity = $selfProc.ProcessorAffinity.ToInt64()
+        ("-- Restored process affinity mask: 0x{0:X}" -f $restoredAffinity) | log
+        if ($pairedRound) {
+            ("restored=0x{0:X}" -f $restoredAffinity) | Add-Content -LiteralPath "$pairedDir\affinity.txt"
+        }
+    }
+    if ($traceRun) { $env:JAVA_TOOL_OPTIONS = $baseOptions }
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
         Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'

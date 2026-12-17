@@ -10,7 +10,7 @@ class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
-                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', trace_filemode='1')
+                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', affinity_mask='', trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -222,7 +222,33 @@ class VolumePrepTests(unittest.TestCase):
     def test_core_freq_unlock_rejects_invalid_or_conflicting_flags(self):
         with self.assertRaisesRegex(ValueError, 'core_freq_unlock'):
             self._make_scenario(core_freq_unlock='yes').setUp()
-        for opts in ({'paired_ac': '1'}, {'concurrency_trace': '1', 'foreground': '1'}):
+        for opts in ({'paired_ac': '1'}, {'concurrency_trace': '1', 'foreground': '1'}, {'affinity_mask': '0xF8000'}):
             with self.subTest(opts=opts):
                 with self.assertRaisesRegex(ValueError, 'core_freq_unlock'):
                     self._make_scenario(core_freq_unlock='1', **opts).setUp()
+
+    def test_affinity_mask_normalizes_and_forwards_for_paired_and_default_runs(self):
+        for raw in ('0xF8000', 'f8000'):
+            with self.subTest(raw=raw):
+                s = self._paired(loops='5', concurrency_trace='0', affinity_mask=raw)
+                s.setUp()
+                s._call = Mock(side_effect=[f'FOREGROUND VALID loop={n}' for n in range(1, 6)])
+                s.runTest()
+                for call in s._call.call_args_list:
+                    self.assertIn(' -affinityMask 0xF8000', call.args[0][1])
+        s = self._paired(loops='5', concurrency_trace='0')
+        s.setUp()
+        s._call = Mock(side_effect=[f'FOREGROUND VALID loop={n}' for n in range(1, 6)])
+        s.runTest()
+        for call in s._call.call_args_list:
+            self.assertNotIn('-affinityMask', call.args[0][1])
+
+    def test_affinity_mask_rejects_invalid_or_zero_values(self):
+        for bad in ('0', '0x0', 'xyz', '-1', '0x10000000000000000', '0xF8000; calc'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'affinity_mask'):
+                    self._make_scenario(affinity_mask=bad).setUp()
+
+    def test_run_script_has_no_hardcoded_compiler_thread_priority(self):
+        run_ps1 = (Path(__file__).resolve().parents[1] / 'spring_petclinic_resources' / 'spring_petclinic_run.ps1').read_text(encoding='utf-8')
+        self.assertNotIn('CompilerThreadPriority', run_ps1)

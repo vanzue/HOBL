@@ -26,6 +26,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
+    Params.setDefault(module, 'affinity_mask', '')
 
 
     def setUp(self):
@@ -36,6 +37,15 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if unlock not in ('0', '1'):
             raise ValueError('core_freq_unlock must be 0 or 1')
         self.core_freq_unlock = unlock == '1'
+        affinity_mask = Params.get(self.module, 'affinity_mask').strip()
+        if affinity_mask:
+            if not re.fullmatch(r'(?:0[xX])?[0-9a-fA-F]{1,16}', affinity_mask):
+                raise ValueError('affinity_mask must be a non-zero hex bitmask, e.g. 0xF8000')
+            mask_value = int(affinity_mask, 16)
+            if mask_value <= 0:
+                raise ValueError('affinity_mask must be a non-zero hex bitmask, e.g. 0xF8000')
+            affinity_mask = f'0x{mask_value:X}'
+        self.affinity_arg = f' -affinityMask {affinity_mask}' if affinity_mask else ''
         foreground = Params.get(self.module, 'foreground').strip().lower()
         if foreground not in ('0', '1', 'false', 'true'):
             raise ValueError('foreground must be 0/1 or false/true')
@@ -58,8 +68,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('paired_ac must be 0 or 1')
         self.paired_ac = paired == '1'
         if self.core_freq_unlock:
-            if self.paired_ac or self.concurrency_trace:
-                raise ValueError('core_freq_unlock cannot be combined with paired_ac or concurrency_trace')
+            if self.paired_ac or self.concurrency_trace or affinity_mask:
+                raise ValueError('core_freq_unlock cannot be combined with paired_ac, concurrency_trace or affinity_mask')
             self.drive_arg = ''
             self.target = f"{self.dut_exec_path}\\{self.resources}"
             self._remote_make_dir(self.target, False)
@@ -173,7 +183,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     cmd += ' -pairedAC 1'
                 if self.concurrency_trace and (not self.paired_ac or loop == int(self.loops)):
                     cmd += ' -concurrencyTrace 1'
-            output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}"], fail_on_exception=False)
+            output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}{self.affinity_arg}"], fail_on_exception=False)
             if self.foreground and (not isinstance(output, str) or
                                     f'FOREGROUND VALID loop={loop}' not in output.splitlines()):
                 raise RuntimeError(f'Missing foreground confirmation for loop {loop}')
