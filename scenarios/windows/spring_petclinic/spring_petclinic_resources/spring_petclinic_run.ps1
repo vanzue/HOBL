@@ -221,6 +221,9 @@ check($lastexitcode)
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
+$origJavaToolOptions = $env:JAVA_TOOL_OPTIONS
+$env:JAVA_TOOL_OPTIONS = "$origJavaToolOptions -XX:CompilerThreadPriority=-2".Trim()
+"-- Hardcoded JVM priority override: JAVA_TOOL_OPTIONS=$($env:JAVA_TOOL_OPTIONS)" | log
 $baseOptions = $env:JAVA_TOOL_OPTIONS
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
@@ -275,7 +278,7 @@ try {
     if ($pairedRound) { Save-PairedPower 'after' }
     if ($recordEtl) { Confirm-PairedCounters 'end' }
 } finally {
-    if ($traceRun) { $env:JAVA_TOOL_OPTIONS = $baseOptions }
+    $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
         Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
