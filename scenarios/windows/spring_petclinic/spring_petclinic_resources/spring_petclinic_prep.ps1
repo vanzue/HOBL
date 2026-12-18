@@ -3,10 +3,7 @@
 
 param(
     [string]$logFile = "",
-    [ValidatePattern('^$|^[A-Za-z]$')][string]$workspaceDrive = "",
-    [string]$expectedVolumeId = "",
-    [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
-    [ValidatePattern('^$|^[A-Za-z0-9_-]+\.ready$')][string]$prepReceipt = ""
+    [string]$WorkloadDrive = ""
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -51,9 +48,6 @@ function checkCmd {
 }
 
 Set-Content -Path $logFile -encoding utf8 "-- spring_petclinic prep started"
-if ($workspaceDrive) {
-    . "$PSScriptRoot\spring_petclinic_volume.ps1"
-}
 
 # --- Remove the msstore source before any winget install so a broken pinned
 # certificate on that source cannot fail the command (winget 0x8a15005e /
@@ -78,23 +72,17 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 "-- Setting up Java 25 environment" | log
 $javaHome = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\JDK\$jdkVersion\hotspot\MSI" -Name Path -ErrorAction SilentlyContinue
 
-$workspace = "$scriptDrive\spring-petclinic"
-$m2Repo = "$scriptDrive\temp\m2-spring-petclinic"
-$receiptPath = $null
+$workload = & "$PSScriptRoot\spring_petclinic_workload.ps1" -WorkloadDrive $WorkloadDrive
+if (-not $workload) { throw " ERROR - Could not initialize PetClinic workload paths." }
+$workspace = $workload.Checkout
+$repo = $workload.Repository
 
 if ($javaHome -and (Test-Path "$javaHome\bin\java.exe")) {
-    if ($workspaceDrive) {
-        $root = Set-PetClinicVolume $workspaceDrive -Prep -ExpectedVolumeId $expectedVolumeId -ExpectedFileSystem $expectedFileSystem
-        if ($prepReceipt) {
-            $receiptPath = Join-Path $root $prepReceipt
-            if (Test-Path -LiteralPath $receiptPath) { Remove-Item -LiteralPath $receiptPath -ErrorAction Stop }
-        }
-        $workspace = "$root\spring-petclinic"
-        $m2Repo = "$root\m2\repository"
-        "Staging JDK from $javaHome to $root\jdk" | log
-        robocopy $javaHome "$root\jdk" /E /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
+    if ($WorkloadDrive) {
+        "Staging JDK from $javaHome to $($workload.Runtime)" | log
+        robocopy $javaHome $workload.Runtime /E /XJ /R:1 /W:1 /NFL /NDL /NP | Out-Null
         if ($LASTEXITCODE -ge 8) { throw " ERROR - JDK staging failed: $LASTEXITCODE" }
-        $javaHome = "$root\jdk"
+        $javaHome = $workload.Runtime
     }
     $Env:JAVA_HOME = $javaHome
     "Set JAVA_HOME to: $javaHome" | log
@@ -115,8 +103,8 @@ java -version 2>&1 | log
 $javaExe = "$Env:JAVA_HOME\bin\java.exe"
 if (Test-Path $javaExe) {
     try {
-        if ($workspaceDrive) {
-            $rule = "HOBL PetClinic $workspaceDrive OpenJDK"
+        if ($WorkloadDrive) {
+            $rule = "HOBL PetClinic $WorkloadDrive OpenJDK"
             Get-NetFirewallRule -DisplayName "$rule (Inbound *)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
             New-NetFirewallRule -DisplayName "$rule (Inbound TCP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol TCP
             New-NetFirewallRule -DisplayName "$rule (Inbound UDP)" -Direction Inbound -Program $javaExe -Action Allow -Profile Private,Public -Protocol UDP
@@ -149,28 +137,24 @@ git -C $workspace checkout --detach $commit
 check($LASTEXITCODE)
 
 "-- Setting up Maven local repository" | log
-if ($workspaceDrive) {
-    New-Item -ItemType Directory -Force -Path $m2Repo -ErrorAction Stop | Out-Null
-    "Using Maven repository: $m2Repo" | log
-} else {
-    if (Test-Path $m2Repo) {
-        Remove-Item -Path $m2Repo -Recurse -Force
+if (-not $WorkloadDrive) {
+    if (Test-Path $repo) {
+        Remove-Item -Path $repo -Recurse -Force
         "Removed existing Maven repository" | log
     }
-    mkdir $m2Repo
+    mkdir $repo
     "Created fresh Maven repository directory" | log
 }
 
 "-- Verify repo" | log
 Set-Location -LiteralPath $workspace -ErrorAction Stop
 "-- Warming Maven cache online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$m2Repo" "-DskipTests" dependency:go-offline
+.\mvnw.cmd "-Dmaven.repo.local=$repo" "-DskipTests" dependency:go-offline
 check($LASTEXITCODE)
 
 "-- Verifying repo online" | log
-.\mvnw.cmd "-Dmaven.repo.local=$m2Repo" clean verify
+.\mvnw.cmd "-Dmaven.repo.local=$repo" clean verify
 check($LASTEXITCODE)
 
 "-- spring_petclinic prep completed" | log
-if ($receiptPath) { New-Item -ItemType File -Path $receiptPath -ErrorAction Stop | Out-Null }
 Exit 0
