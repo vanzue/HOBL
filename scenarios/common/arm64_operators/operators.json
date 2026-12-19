@@ -1,0 +1,133 @@
+{
+  "sources": {
+    "meter.c": "1f0f5f009ebe00ed3fbc387d04df13a7d5ab90b230d3dd35a59acdfcde43d671",
+    "operators.S": "3e59b64988695ec49d864f885ce068df1fcee3f04313826637446264d00e339f",
+    "fixture.h": "cd3e84d11b05842b73fea3636625f092fac9d023ca035db1d7a45b4f0fbd6e82",
+    "reference.inc": "b0db3c1bbe85f10a4acb9f8b6a2916176c0ab143fc41fbed2b3b9247170d3bbb"
+  },
+  "targets": [
+    "COFF ARM64",
+    "Mach-O arm64"
+  ],
+  "probe_xor": {
+    "probe_a": {},
+    "probe_aa": {},
+    "probe_b": {
+      "56": 65536
+    },
+    "probe_c": {
+      "72": 256
+    },
+    "probe_d": {
+      "56": 65536,
+      "72": 256
+    }
+  },
+  "kernels": {
+    "lookup_ref": {
+      "bytes": 232,
+      "sha256": "129d404911eb0a6d145a5bf2eb7dafdec5be99a23cba3b129bf6f9f08a163273"
+    },
+    "probe_a": {
+      "bytes": 148,
+      "sha256": "8ed4ff715d9dfd4cce2a662e232b1c5851083f9c5f794350e214bea510c4f6e9"
+    },
+    "probe_b": {
+      "bytes": 148,
+      "sha256": "4a5733c22d223a140d5568d6830e132c059ee5097df9829d14660535e94f06b8"
+    },
+    "probe_c": {
+      "bytes": 148,
+      "sha256": "1b4e90d50947b8ed589189090f9a629c1878cc3dffa33e5f80e8dc605b9402b4"
+    },
+    "probe_d": {
+      "bytes": 148,
+      "sha256": "6b889fc51c830e97ee8e386f125bb48ae210511425a45d3439ac246118f9094b"
+    },
+    "probe_aa": {
+      "bytes": 148,
+      "sha256": "8ed4ff715d9dfd4cce2a662e232b1c5851083f9c5f794350e214bea510c4f6e9"
+    },
+    "add1": {
+      "bytes": 84,
+      "sha256": "a73508bb32ca2a0f22eb6dbc7815a431c0165507f514c3f04a87dca5d560284c"
+    },
+    "add8": {
+      "bytes": 84,
+      "sha256": "01456aeab29931e2e6684adf3e416b958e2ca17d59e1636f96e362975b1740a7"
+    },
+    "sel1": {
+      "bytes": 116,
+      "sha256": "4b0440925d391bd4283531e37512a605e061453e26384ac65892309b71fead7e"
+    },
+    "sel8": {
+      "bytes": 116,
+      "sha256": "05daa65277dd7d0090acedf26885dc2882e8cb50549c6465c026c29f5219b6c1"
+    },
+    "ptr1": {
+      "bytes": 84,
+      "sha256": "4aa25c724763259c76f9a610900e20a29ed9bcca7987b63dfab76f56225ccde8"
+    },
+    "ptr2": {
+      "bytes": 84,
+      "sha256": "6afb15587e72a5019a1a2a47e9c3713788d35c811d56daa2dcf79d9ed5e9dfca"
+    },
+    "ptr4": {
+      "bytes": 84,
+      "sha256": "ca31ee8846e1980c2a203e4316cfa9cc3731d855614d6bd8ceffe81cec0c281f"
+    },
+    "ptr8": {
+      "bytes": 84,
+      "sha256": "1d1579efb7cb43f5d013920e1a051a32e35b0e1871c0169fab3b4a0df28dacac"
+    },
+    "idx1": {
+      "bytes": 84,
+      "sha256": "edd54483b1a78c8a63883bd9adee4d6f9d5fe13f8fb544ff84209641ac4d65b9"
+    },
+    "idx2": {
+      "bytes": 84,
+      "sha256": "5dd770fd8432963e7c4f7057502bac3bb47f99276d2f8d8ea123ce3ed12a7352"
+    },
+    "idx4": {
+      "bytes": 84,
+      "sha256": "363b995fe5cf7e56757545ef5b8ea94f1240889afb7c699af936646442093ed3"
+    },
+    "idx8": {
+      "bytes": 84,
+      "sha256": "7eb99b24224b56455f8ec499d612deca31b9f7a6cbee1804429d69cc60a6716d"
+    },
+    "branch_op": {
+      "bytes": 76,
+      "sha256": "ae870bbad823d32e3bb75c3e4c5985958d8d3e16821392a754f8156e9a8e403d"
+    },
+    "select_op": {
+      "bytes": 68,
+      "sha256": "6245758099a48c9436e33b2c82ab7678a8130aa2a24def5dff0cf9f95dc634eb"
+    },
+    "code4": {
+      "bytes": 4192,
+      "sha256": "8c910e76a9cdffd631afb92cdb9f059bdfa0b89d0fabb8c840112d84fd197953"
+    },
+    "code32": {
+      "bytes": 32864,
+      "sha256": "6ca6f8954cfbe4a8eb33d7d2723670fe3ab6c99f4766c49be76ac517e1521b4c"
+    },
+    "code64": {
+      "bytes": 65632,
+      "sha256": "2ea6b1b2f1abf6d7c93188778a7ca8672f8213b3cae4e2f2478953a9ea493b8e"
+    },
+    "code128": {
+      "bytes": 131168,
+      "sha256": "3f72ccb05705f9359a4821aaa3d7ff877515e40c39d8b8361e9d32ce69ac0393"
+    },
+    "code256": {
+      "bytes": 262240,
+      "sha256": "ed936a4dfd6cb5b26644de04ef42667f4f9a2609bb5ce25f6bf35066ed0e02eb"
+    },
+    "code512": {
+      "bytes": 524384,
+      "sha256": "4846e2f5da2044da47bca9ffda7cb712fee52ddcdefa779bc2045cd0a726d790"
+    }
+  },
+  "smoke_work": "53999e64678ce3d30963650c2e5457fbe901500a59a8af27e9a0024f53d58dd5"
+}
