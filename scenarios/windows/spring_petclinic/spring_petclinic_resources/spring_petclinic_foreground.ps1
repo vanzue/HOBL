@@ -9,6 +9,7 @@ param(
     [string]$expectedFileSystem,
     [ValidateSet(0, 1)][int]$pairedAC = 0,
     [ValidateSet(0, 1)][int]$concurrencyTrace = 0,
+    [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [guid]$runId

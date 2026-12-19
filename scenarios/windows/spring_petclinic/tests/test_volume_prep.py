@@ -10,7 +10,7 @@ class VolumePrepTests(unittest.TestCase):
     def _make_scenario(self, **overrides):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
-                      paired_ac='0', concurrency_trace='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
+                      paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
                       trace_filemode='1')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
@@ -147,6 +147,26 @@ class VolumePrepTests(unittest.TestCase):
         self.assertIn('-loop 1 -pairedAC 1', loop1_cmd)
         self.assertNotIn('-concurrencyTrace 1', loop1_cmd)
         self.assertIn('-loop 2 -pairedAC 1 -concurrencyTrace 1', loop2_cmd)
+        self.assertNotIn('-pairedPmu', loop2_cmd)
+
+    def test_paired_pmu_preserves_pin_but_never_profiles_warmup(self):
+        s = self._paired(loops='2', concurrency_trace='1', paired_pmu='1', thread_pin='19:0x783E0')
+        s.setUp()
+        s._call = Mock(side_effect=['FOREGROUND VALID loop=1', 'FOREGROUND VALID loop=2'])
+        s.runTest()
+        warm, measured = [c.args[0][1] for c in s._call.call_args_list]
+        for cmd in (warm, measured):
+            self.assertIn('-threadPin 19:0x783E0', cmd)
+        self.assertNotIn('-concurrencyTrace', warm)
+        self.assertNotIn('-pairedPmu', warm)
+        self.assertIn('-concurrencyTrace 1 -pairedPmu 1', measured)
+
+    def test_paired_pmu_rejects_other_modes_before_prep(self):
+        for options in ({}, {'concurrency_trace': '1', 'paired_ac': '0'}, {'paired_pmu': '2'}):
+            s = self._paired(**{'paired_pmu': '1', **options})
+            with self.assertRaisesRegex(ValueError, 'paired_pmu'):
+                s.setUp()
+            s._call.assert_not_called()
 
     def test_rejects_contaminated_paired_plans_before_prep(self):
         for options in ({'concurrency_trace': '1'}, {'iterations': '2'}, {'attempts': '2'}, {'foreground': '0'},

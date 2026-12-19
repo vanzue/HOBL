@@ -32,6 +32,13 @@
         <Stack Value="ReadyThread"/>
       </Stacks>
     </SystemProvider>
+    <SystemProvider Id="PairedSwitches">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="CSwitch"/>
+        <Keyword Value="ReadyThread"/>
+      </Keywords>
+    </SystemProvider>
     <HardwareCounter Id="PetClinicArm64" Strict="true">
       <Counters>
         <Counter Value="InstructionRetired"/>
@@ -85,6 +92,19 @@
             <EventProviderId Value="PetClinicPhases"/>
             <EventProviderId Value="PetClinicPPM"/>
             <EventProviderId Value="PetClinicPower"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+    <Profile Id="PairedPmu.Verbose.File" Name="PairedPmu" Description="PetClinic switch counters, scheduling and phase markers without profiling interrupts" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="PetClinicKernel">
+          <SystemProviderId Value="PairedSwitches"/>
+          <HardwareCounterId Value="PairedArm64"/>
+        </SystemCollectorId>
+        <EventCollectorId Value="PetClinicEvents">
+          <EventProviders>
+            <EventProviderId Value="PetClinicPhases"/>
           </EventProviders>
         </EventCollectorId>
       </Collectors>

@@ -71,9 +71,11 @@ Keep the AC PPM tool defaults (`cp_min_cores=100`, `epp=0`, `sched_policy=2`).
 For the diagnostic plan, replace the last line with
 `spring_petclinic:loops=1 spring_petclinic:concurrency_trace=1 global:trace_filemode=1`.
 The runner starts one named WPR session after clean and stops it before
-coverage reporting, even on a workload failure. The `Paired` profile samples
-only retired instructions and cycles at context switches, alongside scheduler,
-CPU stack, power, disk and phase events. No existing recording is cancelled.
+coverage reporting, even on a workload failure. The default diagnostic uses
+`Trace` (six counters). Add `spring_petclinic:paired_pmu=1` to select
+`PairedPmu`: only retired instructions and cycles at context switches,
+thread scheduling and phase markers, without sampled profiles or ETW stacks.
+No existing recording is cancelled.
 
 Mac scoring settings:
 
@@ -88,6 +90,11 @@ For the diagnostic plan, replace the last line with
 Full Xcode, Instruments CPU Counters and recording permission are required.
 The diagnostic-only gate waits for Instruments on the package JVM and then
 the Surefire fork. No Maven phase is replayed to capture counters.
+
+On either platform a diagnostic can use `loops=2` for one untraced `S1`
+warmup followed by `D1`. The same workload settings apply to both rounds.
+In D1, `jdk.MethodTrace` records `DefaultMaven.execute` and javac; the
+Maven execution interval is not the CLI's printed `Total time`.
 
 Use `paired-S1` through `paired-S5` for scores. Only offline package and test
 are timed. The untimed clean uses `-V` to record the actual Maven and JDK

@@ -9,11 +9,15 @@ param(
     [ValidateSet('','NTFS','ReFS')][string]$expectedFileSystem = "",
     [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
     [ValidateRange(0, 5)][int]$pairedRound = 0,
+    [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [object]$foregroundMonitor
 )
 
+if ($pairedPmu -and !($pairedRound -and $traceRun)) {
+    throw ' ERROR - pairedPmu requires a paired diagnostic round'
+}
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
     Exit 1
@@ -116,6 +120,13 @@ function Confirm-PairedCounters([string]$Boundary) {
     $sessions = Get-Content -LiteralPath "$pairedDir\pmc-$Boundary.txt" -Raw
     if ($sessions -notmatch 'InstructionRetired' -or $sessions -notmatch 'CycleCount') {
         throw " ERROR - Missing ARM64 counter session at $Boundary"
+    }
+    if ($pairedPmu) {
+        $names = [regex]::Matches($sessions, '(\w+)\(\d+\)') | ForEach-Object { $_.Groups[1].Value }
+        if ([regex]::Matches($sessions, 'Logger Id').Count -ne 1 -or
+            (($names | Sort-Object) -join ',') -ne 'CycleCount,InstructionRetired') {
+            throw " ERROR - Expected one exclusive instruction/cycle session at $Boundary"
+        }
     }
 }
 
@@ -294,7 +305,9 @@ if ($recordEtl) {
     if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-before.txt").Trim() -ne 'No PMC profile sources are being used.') {
         throw ' ERROR - Cannot establish exclusive PMC availability; no session cancelled'
     }
-    Invoke-PairedWpr @('-start', "${profile}!Trace.Verbose", '-filemode', '-instancename', $instance) 'wpr-start'
+    $profileName = if ($pairedPmu) { 'PairedPmu.Verbose' } else { 'Trace.Verbose' }
+    if ($pairedPmu) { Invoke-PairedWpr @('-pmcsources') 'pmc-sources' }
+    Invoke-PairedWpr @('-start', "${profile}!$profileName", '-filemode', '-instancename', $instance) 'wpr-start'
 }
 $origAffinity = $null
 try {

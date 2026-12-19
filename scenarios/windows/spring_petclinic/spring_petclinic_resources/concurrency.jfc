@@ -18,7 +18,7 @@
   <event name="jdk.ClassLoad"><setting name="enabled" control="paired">false</setting><setting name="threshold">0 ms</setting><setting name="stackTrace">false</setting></event>
   <event name="jdk.MethodTrace">
     <setting name="enabled" control="paired">false</setting>
-    <setting name="filter">com.sun.tools.javac.main.JavaCompiler::compile</setting>
+    <setting name="filter">com.sun.tools.javac.main.JavaCompiler::compile;org.apache.maven.DefaultMaven::execute</setting>
     <setting name="threshold">0 ms</setting>
     <setting name="stackTrace">false</setting>
   </event>

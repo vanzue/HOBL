@@ -36,8 +36,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         self.concurrency_trace = trace == '1'
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or self.loops != ('1' if self.concurrency_trace else '5')):
-                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1 separate diagnostic loop')
+                    or self.loops not in (('1', '2') if self.concurrency_trace else ('5',))):
+                raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             tools = set(Params.get('global', 'tools').split())
             if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
                 raise ValueError('paired_ac requires default Mac power settings and no plan-wide trace or auto_recharge')
@@ -80,7 +80,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             logging.info(f"Running loop {i + 1}")
             command = f"{self.target}/{self.module}_run.sh"
             if self.paired_ac:
-                label = 'D1' if self.concurrency_trace else f'S{i + 1}'
+                label = 'D1' if self.concurrency_trace and i + 1 == int(self.loops) else f'S{i + 1}'
                 command += f' {label}'
             output = self._call(["zsh", command], fail_on_exception=False)
             if self.paired_ac and (not isinstance(output, str) or f'PAIRED VALID {label}' not in output.splitlines()):

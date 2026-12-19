@@ -23,6 +23,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'foreground', '0')
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
+    Params.setDefault(module, 'paired_pmu', '0')
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -82,6 +83,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if paired not in ('0', '1'):
             raise ValueError('paired_ac must be 0 or 1')
         self.paired_ac = paired == '1'
+        pmu = Params.get(self.module, 'paired_pmu')
+        if pmu not in ('0', '1') or (pmu == '1' and not (self.paired_ac and self.concurrency_trace)):
+            raise ValueError('paired_pmu must be 0/1 and requires paired_ac=1 and concurrency_trace=1')
+        self.paired_pmu = pmu == '1'
         if self.core_freq_unlock:
             if self.paired_ac or self.concurrency_trace or affinity_mask or thread_pin:
                 raise ValueError('core_freq_unlock cannot be combined with paired_ac, concurrency_trace, affinity_mask or thread_pin')
@@ -204,6 +209,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     cmd += ' -pairedAC 1'
                 if self.concurrency_trace and (not self.paired_ac or loop == int(self.loops)):
                     cmd += ' -concurrencyTrace 1'
+                    if self.paired_pmu:
+                        cmd += ' -pairedPmu 1'
             output = self._call(["pwsh", f"{cmd} -startTime {start_time}{self.drive_arg}{self.affinity_arg}{self.thread_pin_arg}"], fail_on_exception=False)
             if self.foreground and (not isinstance(output, str) or
                                     f'FOREGROUND VALID loop={loop}' not in output.splitlines()):

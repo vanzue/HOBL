@@ -35,8 +35,8 @@ class PairedMacTests(unittest.TestCase):
         return s
 
     def test_cached_prep_only_refreshes_files_and_profiles_d1(self):
-        for trace, labels in (('0', ['S1', 'S2', 'S3', 'S4', 'S5']), ('1', ['D1'])):
-            with self.subTest(trace=trace):
+        for trace, labels in (('0', ['S1', 'S2', 'S3', 'S4', 'S5']), ('1', ['D1']), ('1', ['S1', 'D1'])):
+            with self.subTest(trace=trace, labels=labels):
                 s = self.scenario(loops=str(len(labels)), concurrency_trace=trace)
                 s.setUp()
                 for call in s._upload.call_args_list:
