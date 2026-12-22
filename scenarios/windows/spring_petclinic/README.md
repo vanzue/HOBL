@@ -108,6 +108,32 @@ and their `.counters.xml.gz` exports on Mac. Never average D1
 into the scores or treat attachment waits as workload time. Check actual
 per-window counter coverage before attributing time to CPI or frequency.
 
+### Full Arm 4a policy (Windows ARM64, opt-in)
+
+Use the paired Windows settings above, including Best Performance, a foreground
+ReFS workspace and the PPM tool. Add `ppm_core_parking_epp_sched:arm4a=1`.
+Leave `thread_pin`, `affinity_mask` and `core_freq_unlock` unset. The latter
+runs a separate synthetic frequency sweep, not PetClinic. The default `arm4a=0`
+keeps the existing PPM tool unchanged. This flag does not modify JVM options.
+
+- Qualification: `spring_petclinic:loops=2 spring_petclinic:concurrency_trace=1 spring_petclinic:paired_pmu=1 global:trace_filemode=1` (S1 untraced, D1 traced).
+- Separate scoring plan: `spring_petclinic:loops=5 spring_petclinic:concurrency_trace=0 spring_petclinic:paired_pmu=0`. Report S1 separately and average S2–S5.
+
+The tool requires English `powercfg /qh` output and all 21 AC settings to be
+readable on both the active scheme and Best Performance overlay **before** any
+write. It keeps autonomous control enabled. Missing settings, a failed write,
+incorrect readback or an end-of-run mismatch invalidate the run. Check the
+`ppm_core_parking_epp_sched` directory for `ppm_{before,after,end,restored}.txt`
+and the corresponding `ppm_overlay_*` files. The tool snapshots original values
+in `hobl_bin\ppm_arm4a.pending.json` before applying the policy. Recovery uses
+`ppm_arm4a.ps1 -Action Restore`; a pending record blocks another apply until
+restoration is verified. Do not delete the record to bypass this check.
+
+Policy readback is not a frequency measurement. Validate cycle and instruction
+coverage in the relevant ETL dispatches before comparing effective GHz or CPI;
+a core without qualifying work provides no frequency result. Test the policy
+without changing the machine using `powershell.exe -NoProfile -File .\tests\Test-Arm4a.ps1`.
+
 ## Run it standalone (Windows)
 
 ```powershell

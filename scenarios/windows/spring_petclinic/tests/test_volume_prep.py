@@ -11,7 +11,7 @@ class VolumePrepTests(unittest.TestCase):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
-                      trace_filemode='1')
+                      trace_filemode='1', arm4a='0')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -160,6 +160,33 @@ class VolumePrepTests(unittest.TestCase):
         self.assertNotIn('-concurrencyTrace', warm)
         self.assertNotIn('-pairedPmu', warm)
         self.assertIn('-concurrencyTrace 1 -pairedPmu 1', measured)
+
+    def test_arm4a_keeps_scoring_and_pmu_separate_and_unpinned(self):
+        for trace, count in [('0', 5), ('1', 2)]:
+            s = self._paired(arm4a='1', loops=str(count), concurrency_trace=trace, paired_pmu=trace)
+            s.setUp()
+            s._call = Mock(side_effect=[f'FOREGROUND VALID loop={i}' for i in range(1, count + 1)])
+            s.runTest()
+            self.assertEqual(s._call.call_count, count)
+            for i, call in enumerate(s._call.call_args_list, 1):
+                args = call.args[0][1]
+                self.assertIn('-pairedAC 1', args)
+                self.assertNotIn('-threadPin', args)
+                self.assertNotIn('-affinityMask', args)
+                self.assertNotIn('core_freq_unlock', args)
+                self.assertEqual('-concurrencyTrace 1 -pairedPmu 1' in args, trace == '1' and i == 2)
+
+    def test_arm4a_rejects_conflicting_plans_before_prep(self):
+        for opts in ({'paired_ac': '0'}, {'core_freq_unlock': '1'}, {'thread_pin': '19:783E0'},
+                     {'affinity_mask': '0xF8000'}, {'concurrency_trace': '1', 'loops': '2'},
+                     {'concurrency_trace': '1', 'paired_pmu': '1', 'loops': '1'},
+                     {'arm4a': 'true'}, {'tools': 'power_mode'}):
+            with self.subTest(opts=opts):
+                s = self._paired(**{'arm4a': '1', **opts})
+                with self.assertRaises(ValueError):
+                    s.setUp()
+                s._call.assert_not_called()
+                s._upload.assert_not_called()
 
     def test_paired_pmu_rejects_other_modes_before_prep(self):
         for options in ({}, {'concurrency_trace': '1', 'paired_ac': '0'}, {'paired_pmu': '2'}):

@@ -87,6 +87,15 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if pmu not in ('0', '1') or (pmu == '1' and not (self.paired_ac and self.concurrency_trace)):
             raise ValueError('paired_pmu must be 0/1 and requires paired_ac=1 and concurrency_trace=1')
         self.paired_pmu = pmu == '1'
+        ppm = 'ppm_core_parking_epp_sched'
+        arm4a = Params.get(ppm, 'arm4a')
+        if arm4a not in (None, '', '0', '1'):
+            raise ValueError('arm4a must be 0 or 1')
+        if arm4a == '1':
+            if not self.paired_ac or self.core_freq_unlock or affinity_mask or thread_pin:
+                raise ValueError('Arm 4a requires unpinned paired_ac, not core_freq_unlock')
+            if self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
+                raise ValueError('Arm 4a diagnostics require loops=2 and paired_pmu=1')
         if self.core_freq_unlock:
             if self.paired_ac or self.concurrency_trace or affinity_mask or thread_pin:
                 raise ValueError('core_freq_unlock cannot be combined with paired_ac, concurrency_trace, affinity_mask or thread_pin')
@@ -104,7 +113,6 @@ class SpringPetClinic(core.app_scenario.Scenario):
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
             tools = set(Params.get('global', 'tools').split())
-            ppm = 'ppm_core_parking_epp_sched'
             if tools - {'display', 'audio_volume', 'run_report', 'power_mode', ppm} or Params.getCalculated('trace_providers'):
                 raise ValueError('paired_ac requires no plan-wide trace, power_light or auto_recharge; replace global:tools')
             if (not {'power_mode', ppm} <= tools or Params.get('power_mode', 'mode').lower() != 'best performance'
