@@ -29,6 +29,12 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
+        # One-off validation after plan 22411 reused the old Mac scripts.
+        marker = "/Users/Shared/hobl_bin/prep_status/mac_spring_petclinic10"
+        if self._check_remote_file_exists(marker, in_exec_path=False):
+            self._call(["rmdir", marker])
+            logging.info("Removed PetClinic prep marker: %s", marker)
+
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
             logging.info("Preparing for first use.")
