@@ -14,7 +14,9 @@ import java.nio.file.Path;
 public class PetClinicGate {
     public static void premain(String role, Instrumentation instrumentation) throws Throwable {
         String command = System.getProperty("sun.java.command", "");
-        if (role.equals("package")) {
+        if (role.equals("replay")) {
+            if (!command.startsWith("H1Replay run ")) throw new IllegalStateException("Unexpected H1 command");
+        } else if (role.equals("package")) {
             if (!command.startsWith("org.codehaus.plexus.classworlds.launcher.Launcher ")) return;
         } else if (!command.contains("surefirebooter-") &&
                 !command.startsWith("org.apache.maven.surefire.booter.ForkedBooter ")) {

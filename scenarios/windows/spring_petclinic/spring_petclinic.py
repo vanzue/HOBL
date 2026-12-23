@@ -29,12 +29,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'workspace_filesystem', '')
     Params.setDefault(module, 'affinity_mask', '')
     Params.setDefault(module, 'thread_pin', '')
+    Params.setDefault(module, 'h1', 'off', valOptions=['off', 'qualify', 'score'])
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.h1 = Params.get(self.module, 'h1')
+        if self.h1 not in ('off','qualify','score'):
+            raise ValueError('Unexpected H1 stage')
         unlock = Params.get(self.module, 'core_freq_unlock').strip()
         if unlock not in ('0', '1'):
             raise ValueError('core_freq_unlock must be 0 or 1')
@@ -91,12 +95,17 @@ class SpringPetClinic(core.app_scenario.Scenario):
         arm4a = Params.get(ppm, 'arm4a')
         if arm4a not in (None, '', '0', '1'):
             raise ValueError('arm4a must be 0 or 1')
+        if self.h1 != 'off':
+            if (arm4a != '1' or not self.paired_pmu or thread_pin or affinity_mask or
+                    self.loops != ('1' if self.h1 == 'qualify' else '5') or
+                    Params.get(ppm, 'recover_22440') != '0'):
+                raise ValueError('H1 requires unpinned Arm 4a, final PMU, and one qualifying or five scoring rounds')
         if arm4a == '1':
             if not self.paired_ac or self.core_freq_unlock or affinity_mask:
                 raise ValueError('Arm 4a requires paired_ac without core_freq_unlock or affinity_mask')
             if thread_pin and (self.concurrency_trace or thread_pin not in ('19:0x7FFFF', '19:0x783E0')):
                 raise ValueError('Arm 4a thread_pin is limited to untraced CPU19 scoring arms 1A and 1B')
-            if self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
+            if self.h1 == 'off' and self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
                 raise ValueError('Arm 4a diagnostics require loops=2 and paired_pmu=1')
         if self.core_freq_unlock:
             if self.paired_ac or self.concurrency_trace or affinity_mask or thread_pin:
@@ -110,7 +119,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or self.loops not in (('1', '2') if self.concurrency_trace else ('5',))):
+                    or (self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
@@ -183,6 +192,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
                              self.target, check_modified=False)
 
         if self.paired_ac:
+            if self.h1 != 'off':
+                for name in ('H1Watch.java', 'H1Replay.java', 's14.tsv', 'expected.sha'):
+                    self._upload(fr'scenarios\common\petclinic_trace\h1\{name}', self.target, check_modified=False)
+                self._upload(fr'scenarios\windows\{self.module}\{self.resources}\H1.ps1', self.target, check_modified=False)
             self._upload(r'scenarios\common\petclinic_trace\PetClinicEvidence.java', self.target, check_modified=False)
             if self.concurrency_trace:
                 self._upload(r'providers\petclinic_arm64_concurrency.wprp', self.target, check_modified=False)
@@ -210,6 +223,27 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, expected_exit_code="0", timeout=900)
             return
         start_time = datetime.now().astimezone().isoformat()
+        if self.h1 != 'off':
+            try:
+                self._call(['pwsh', f'-NoProfile -File "{self.target}\\H1.ps1" -Stage compile{self.drive_arg}'])
+                steps = ['anchor', 'qualify'] if self.h1 == 'qualify' else ['score']
+                for loop, step in enumerate(steps, 1):
+                    cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
+                           f'-h1 {step} -startTime {start_time}{self.drive_arg}')
+                    if step == 'anchor':
+                        cmd += ' -pairedAC 1 -concurrencyTrace 1 -pairedPmu 1'
+                    out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=2400)
+                    if not isinstance(out, str) or f'FOREGROUND VALID loop={loop}' not in out.splitlines():
+                        raise RuntimeError(f'H1 missing foreground receipt: {step}')
+                    if step != 'anchor' and f'H1 COMPLETE {step}' not in out:
+                        raise RuntimeError(f'H1 missing completion: {step}')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('H1 partial results copy failed')
+                raise
         for loop in range(1, int(self.loops) + 1):
             logging.info(f"Running loop {loop}")
             cmd = f"{self.target}\\{self.module}_run.ps1"

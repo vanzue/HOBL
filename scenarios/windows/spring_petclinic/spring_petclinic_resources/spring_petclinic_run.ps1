@@ -12,6 +12,7 @@ param(
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
+    [switch]$h1Anchor,
     [object]$foregroundMonitor
 )
 
@@ -405,6 +406,10 @@ try {
 
     if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
     if ($traceRun) { Set-PhaseRecording 'test' }
+    if ($h1Anchor) {
+        if (!$traceRun -or !$pairedPmu) { throw 'H1 anchor requires a diagnostic trace' }
+        $env:JAVA_TOOL_OPTIONS += " -javaagent:$scriptDrive\hobl_data\h1\watch.jar=$scriptDrive\hobl_data\h1"
+    }
     Write-RunPhaseMarker "phase.run_test.start"
     "-- spring_petclinic test started" | log
     $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"

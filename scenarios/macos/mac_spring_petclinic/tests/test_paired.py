@@ -17,7 +17,7 @@ spec.loader.exec_module(counters)
 
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
-        values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0',
+        values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -50,6 +50,21 @@ class PairedMacTests(unittest.TestCase):
                 s._call.side_effect = [f'PAIRED VALID {label}' for label in labels]
                 s.runTest()
                 self.assertEqual([c.args[0][1].split()[-1] for c in s._call.call_args_list], labels)
+
+    def test_h1_modes(self):
+        for stage, count in [('qualify','1'), ('score','5')]:
+            s=self.scenario(h1=stage, loops=count, concurrency_trace='1')
+            s.setUp()
+            which={PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list}
+            self.assertTrue({'H1Watch.java','H1Replay.java','h1_mac.py','s14.tsv','expected.sha','concurrency.jfc'}<=which)
+            s._call.return_value='H1 COMPLETE '+stage
+            s.runTest()
+            self.assertIn('h1_mac.py" '+stage,s._call.call_args.args[0][1])
+            s.result_dir='log';s._copy_data_from_remote=Mock();s._call.return_value='no receipt'
+            with self.assertRaises(RuntimeError):s.runTest()
+            s._copy_data_from_remote.assert_called_once()
+        for stage,count in [('qualify','5'),('score','1'),('bad','1')]:
+            with self.assertRaises(ValueError):self.scenario(h1=stage,loops=count,concurrency_trace='1').setUp()
 
     def test_invalid_shape_and_stale_confirmation_fail_closed(self):
         for options in ({'concurrency_trace': '1'}, {'iterations': '2'}, {'attempts': '2'}, {'tools': 'auto_recharge'}):

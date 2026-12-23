@@ -47,10 +47,15 @@ def recording_env(tmp, out, phase, role):
     settings = RESOURCES / 'concurrency.jfc'
     options = (f'"-XX:StartFlightRecording=settings={settings},filename={out}/{phase}-%p.jfr,dumponexit=true,paired=true" '
                f'-Xlog:jfr+startup=off --enable-native-access=ALL-UNNAMED "-javaagent:{jar}={role}"')
+    watch = os.environ.get('H1_WATCH_DIR')
+    if watch and role == 'fork':
+        if watch != '/Users/Shared/hobl_data/h1':
+            raise ValueError('Unexpected H1 observer location')
+        options += f' -javaagent:{watch}/watch.jar={watch}'
     return dict(os.environ, HOBL_PETCLINIC_GATE=str(tmp), JAVA_TOOL_OPTIONS=options)
 
 
-def capture(exe, env, tmp, trace, role, command, work_env, stream):
+def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=None):
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
     notice = 'hobl.petclinic.' + uuid.uuid4().hex
     token, state = ctypes.c_int(), ctypes.c_int()
@@ -62,7 +67,8 @@ def capture(exe, env, tmp, trace, role, command, work_env, stream):
         if lib.notify_check(token, ctypes.byref(state)):
             raise RuntimeError('Cannot prime Instruments readiness')
         info.update(start_utc_ns=time.time_ns(), start_monotonic_ns=time.monotonic_ns())
-        runner = subprocess.Popen(command, env=work_env)
+        runner = subprocess.Popen(command, env=work_env, stdout=child_log,
+                                  stderr=subprocess.STDOUT if child_log else None)
         deadline = time.monotonic() + 180
         while not (markers := list(tmp.glob(role + '-*'))):
             if runner.poll() is not None or time.monotonic() >= deadline:
@@ -142,10 +148,15 @@ def main(out, phase, command):
         tmp = Path(folder)
         trace = tmp / f'{role}.trace'
         work_env = recording_env(tmp, out, phase, role)
-        info = capture(exe, env, tmp, trace, role, command, work_env, stream)
-        (out / f'{role}-capture.json').write_text(json.dumps(info, indent=2))
-        archive = out / f'{role}-{info["pid"]}.trace.zip'
-        subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, archive], check=True, timeout=600)
+        info = None
+        try:
+            info = capture(exe, env, tmp, trace, role, command, work_env, stream)
+            (out / f'{role}-capture.json').write_text(json.dumps(info, indent=2))
+        finally:
+            if trace.is_dir():
+                suffix = info['pid'] if info else 'partial'
+                archive = out / f'{role}-{suffix}.trace.zip'
+                subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', trace, archive], check=True, timeout=600)
         verify(exe, env, trace, out / f'{role}.toc.xml', info)
 
 

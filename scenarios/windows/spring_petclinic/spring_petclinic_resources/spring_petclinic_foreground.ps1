@@ -12,6 +12,7 @@ param(
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
+    [ValidateSet('anchor','qualify','score')][string]$h1,
     [guid]$runId
 )
 
@@ -83,7 +84,17 @@ try {
     if ($concurrencyTrace) {
         $PSBoundParameters['traceRun'] = "$loop-$runId"
     }
-    $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
+    $null = $PSBoundParameters.Remove('h1')
+    if ($h1 -in 'qualify','score') {
+        foreach ($paramName in 'startTime','pairedRound','traceRun','pairedPmu','threadPin','affinityMask') {
+            $null=$PSBoundParameters.Remove($paramName)
+        }
+        $PSBoundParameters['Stage']=$h1
+        $workload=Get-Command -Name "$PSScriptRoot\H1.ps1" -CommandType ExternalScript
+    } else {
+        if ($h1 -eq 'anchor') { $PSBoundParameters['h1Anchor']=$true }
+        $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
+    }
     if (!$workload.Parameters.ContainsKey('foregroundMonitor')) { throw ' ERROR - Stale PetClinic run script' }
     & $workload @PSBoundParameters -foregroundMonitor $monitor *>> $output
     if ($LASTEXITCODE -ne 0) { throw " ERROR - PetClinic exited with code $LASTEXITCODE" }

@@ -22,6 +22,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
+    Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score'])
 
 
     def setUp(self):
@@ -34,9 +35,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('paired_ac and concurrency_trace must be 0/1; concurrency_trace requires paired_ac=1')
         self.paired_ac = paired == '1'
         self.concurrency_trace = trace == '1'
+        self.h1 = Params.get(self.module, 'h1')
+        if self.h1 != 'off' and (self.h1 not in ('qualify','score') or not self.paired_ac or
+                                not self.concurrency_trace or self.loops != ('1' if self.h1 == 'qualify' else '5')):
+            raise ValueError('H1 requires paired diagnostic collection after qualification or five scoring rounds')
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or self.loops not in (('1', '2') if self.concurrency_trace else ('5',))):
+                    or (self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             tools = set(Params.get('global', 'tools').split())
             if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
@@ -68,6 +73,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if self.concurrency_trace:
                 files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java'),
                               r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
+            if self.h1 != 'off':
+                files.append(os.path.join(source, 'h1_mac.py'))
+                files.extend(fr'scenarios\common\petclinic_trace\h1\{name}' for name in
+                             ('H1Watch.java','H1Replay.java','s14.tsv','expected.sha'))
             for path in files:
                 self._upload(path, self.target, check_modified=False)
 
@@ -76,6 +85,19 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.h1 != 'off':
+            try:
+                out = self._call(['/usr/bin/python3', f'"{self.target}/h1_mac.py" {self.h1}'],
+                                 timeout=3600, fail_on_exception=False)
+                if not isinstance(out, str) or f'H1 COMPLETE {self.h1}' not in out.splitlines():
+                    raise RuntimeError('H1 did not complete')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('H1 partial results copy failed')
+                raise
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
             command = f"{self.target}/{self.module}_run.sh"

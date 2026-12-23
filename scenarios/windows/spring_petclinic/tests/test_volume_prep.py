@@ -11,7 +11,7 @@ class VolumePrepTests(unittest.TestCase):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
-                      trace_filemode='1', arm4a='0')
+                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -196,6 +196,20 @@ class VolumePrepTests(unittest.TestCase):
                         self.assertTrue(cmd.endswith('-threadPin ' + pin))
                     for arg in ('-affinityMask', '-concurrencyTrace', '-pairedPmu'):
                         self.assertNotIn(arg, cmd)
+
+    def test_h1_foreground_and_capture(self):
+        for stage, loops, steps in [('qualify','1',['anchor','qualify']), ('score','5',['score'])]:
+            s=self._paired(h1=stage, loops=loops, arm4a='1', concurrency_trace='1', paired_pmu='1')
+            s.setUp()
+            s._call=Mock(side_effect=['compiled']+[f'H1 COMPLETE {k}\nFOREGROUND VALID loop={i}' for i,k in enumerate(steps,1)])
+            s.runTest()
+            self.assertEqual(len(s._call.call_args_list),1+len(steps))
+            for step,c in zip(steps,s._call.call_args_list[1:]):
+                self.assertIn('-h1 '+step,c.args[0][1])
+                self.assertEqual('-pairedPmu 1' in c.args[0][1],step=='anchor')
+        for kw in ({'thread_pin':'19:0x7FFFF'},{'loops':'2'},{'recover_22440':'1'},{'paired_pmu':'0'}):
+            with self.assertRaises(ValueError):
+                self._paired(**dict(dict(h1='score',arm4a='1',concurrency_trace='1',paired_pmu='1'),**kw)).setUp()
 
     def test_arm4a_rejects_conflicting_plans_before_prep(self):
         for opts in ({'paired_ac': '0'}, {'core_freq_unlock': '1'}, {'thread_pin': '19:783C0'},
