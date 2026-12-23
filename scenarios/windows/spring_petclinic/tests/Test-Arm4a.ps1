@@ -11,7 +11,8 @@ $source = Join-Path $PSScriptRoot '..\..\..\..\utilities\open_source\ppm_arm4a.p
 $sweep = Join-Path $PSScriptRoot '..\spring_petclinic_resources\core_freq_unlock.ps1'
 $baseId = '381b4222-f694-41f0-9685-ff5bb260df2e'
 $modeId = 'ded574b5-45a0-4f42-8737-46345c09c238'
-$mock = @{ mode=$modeId; writes=0; failAt=0; ignoreAt=0; omit=''; config=@{} }
+$mock = @{ mode=$modeId; writes=0; failAt=0; ignoreAt=0; omit=''; config=@{}; defaults=@{}
+           denyRead=$false; denyRemove=$false; missingBase=''; asNone=$false; omitAlias=$false }
 $mock.config[$baseId] = @{}
 $mock.config[$modeId] = @{}
 
@@ -24,6 +25,16 @@ function Assert-Error([scriptblock]$Call, $Pattern) {
     throw "Expected failure: $Pattern"
 }
 function Mock-Overlay { return $mock.mode }
+function Mock-Index([guid]$Id) {
+    if ($mock.denyRead) { throw 'Denied registry read' }
+    return $mock.config[$modeId][$Id.ToString()]
+}
+function Mock-Remove([string]$LiteralPath, [string]$Name) {
+    Assert-True (Test-Path -LiteralPath $pending) 'Delete before journal commit'
+    Assert-True ($Name -eq 'ACSettingIndex' -and $LiteralPath.Contains($modeId)) 'Unexpected deletion'
+    if ($mock.denyRemove) { throw 'Denied removal' }
+    $mock.config[$modeId].Remove(($LiteralPath -split '\\')[-1])
+}
 function Mock-PowerCfg {
     $global:LASTEXITCODE = 0
     $id = [string]$args[1]
@@ -31,18 +42,25 @@ function Mock-PowerCfg {
         '/getactivescheme' { "Power Scheme GUID: $baseId" }
         '/qh' {
             "Power Scheme GUID: $id  (fixture)"
+            '  Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00'
             foreach ($setting in $mock.ids.Keys) {
                 if ($id -eq $modeId -and $mock.omit -eq $setting) { continue }
-                "  Power Setting GUID: $($mock.ids[$setting])  (fixture)"
-                "    GUID Alias: $setting"
-                '    Current AC Power Setting Index: 0x{0:x8}' -f $mock.config[$id][$mock.ids[$setting]]
+                if ($id -eq $baseId -and $mock.missingBase -eq $setting) { continue }
+                $guid = $mock.ids[$setting]
+                $value = $mock.config[$id][$guid]
+                if ($null -eq $value) { $value = $mock.defaults[$guid] }
+                if ($null -eq $value -and !$mock.asNone) { continue }
+                "  Power Setting GUID: $guid  (fixture)"
+                if ($id -eq $baseId -or !$mock.omitAlias) { "    GUID Alias: $setting" }
+                if ($null -eq $value) { '    Current AC Power Setting Index: None' }
+                else { '    Current AC Power Setting Index: 0x{0:x8}' -f $value }
                 '    Current DC Power Setting Index: 0x000000ff'
             }
         }
         '/setacvalueindex' {
             Assert-True (Test-Path -LiteralPath $pending) 'Write before journal commit'
             $guid = [string]$args[3]
-            Assert-True ($mock.config[$id].ContainsKey($guid)) "Invalid setting $id $guid"
+            Assert-True ($mock.config[$baseId].ContainsKey($guid)) "Invalid setting $id $guid"
             $mock.writes++
             if ($mock.writes -eq $mock.failAt) { $global:LASTEXITCODE = 1; return }
             if ($mock.writes -ne $mock.ignoreAt) { $mock.config[$id][$guid] = [int]$args[4] }
@@ -61,7 +79,9 @@ function Assert-Restored {
 try {
     $text = [IO.File]::ReadAllText($source).Replace('powercfg.exe', 'Mock-PowerCfg').Replace('Get-ItemPropertyValue', 'Mock-Overlay')
     $text = $text -replace 'Start-Sleep -Seconds \d+', ''
-    Assert-True ($text -notmatch 'powercfg\.exe|Get-ItemPropertyValue') 'Missing mock'
+    $text = $text -replace '(?s)function Get-OverlayIndex.*?\r?\n}', 'function Get-OverlayIndex([guid]$Id) { Mock-Index $Id }'
+    $text = $text.Replace('Remove-ItemProperty', 'Mock-Remove')
+    Assert-True ($text -notmatch 'powercfg\.exe|Get-ItemPropertyValue|Remove-ItemProperty|OpenSubKey') 'Missing mock'
     [IO.File]::WriteAllText($tool, $text)
     # Independent oracle: extract only the four cumulative maps from the original sweep. Never execute it.
     $s = [IO.File]::ReadAllText($sweep)
@@ -77,8 +97,12 @@ try {
     foreach ($id in $ids.Values) { $mock.config[$baseId][$id] = 11; $mock.config[$modeId][$id] = 22 }
 
     $mock.omit = 'PERFEPP2'
-    Assert-Error { & $tool Apply } 'Missing PERFEPP2'
-    $mock.omit = ''; $mock.mode = [guid]::Empty.ToString()
+    Assert-Error { & $tool Apply } 'registry/powercfg disagree for PERFEPP2'
+    $mock.omit = ''; $mock.missingBase = 'PERFEPP2'
+    Assert-Error { & $tool Apply } 'Missing PERFEPP2 in ppm_before.txt'
+    $mock.missingBase = ''; $mock.denyRead = $true
+    Assert-Error { & $tool Apply } 'Denied registry read'
+    $mock.denyRead = $false; $mock.mode = [guid]::Empty.ToString()
     Assert-Error { & $tool Apply } 'Best Performance'
     $mock.mode = $modeId
     Assert-True ($mock.writes -eq 0) 'Changed power during preflight'
@@ -112,7 +136,33 @@ try {
     Assert-True (Test-Path -LiteralPath $pending) 'Lost recovery state on restore failure'
     & $tool Restore
     Assert-Restored
-    Write-Host 'PASS: Arm 4a preflight, 21x2 policy, rollback, retry and idempotent cleanup'
+    $gap = $ids['PERFEPP2']; $inherited = $ids['LATENCYHINTEPP']
+    $mode = $mock.config[$modeId]
+    $mode.Remove($gap); $mode.Remove($inherited); $mock.defaults[$inherited] = 0
+    foreach ($asNone in $false, $true) {
+        $mock.asNone = $asNone; $mock.omitAlias = $asNone
+        & $tool Apply
+        $orig = (Get-Content -Raw -LiteralPath $pending | ConvertFrom-Json).settings
+        $row = $orig | Where-Object name -eq PERFEPP2
+        Assert-True ($null -eq $row.overlay -and $false -eq $row.overlayStored) 'Absent coerced to zero'
+        Assert-True ($mode[$gap] -eq 0 -and $mode.Count -eq 21) 'Missing override not applied'
+        & $tool Finish
+        Assert-True (!$mode.ContainsKey($gap) -and !$mode.ContainsKey($inherited)) 'Leaked override'
+    }
+    $mock.asNone = $false; $mock.omitAlias = $false
+    $mock.ignoreAt = $mock.writes + 10
+    Assert-Error { & $tool Apply } 'rolled back: Arm 4a overlay PERFEPP2'
+    Assert-True (!(Test-Path $pending) -and !$mode.ContainsKey($gap)) 'Rollback created sparse override'
+    & $tool Apply
+    $mock.denyRemove = $true
+    Assert-Error { & $tool Restore } 'Denied removal|registry/powercfg disagree'
+    Assert-True (Test-Path $pending) 'Delete failure discarded journal'
+    $mock.denyRemove = $false
+    & $tool Restore
+    Assert-True (!$mode.ContainsKey($gap) -and $mode.Count -eq 19) 'Retry left temporary entries'
+    $mode[$gap] = 22; $mode[$inherited] = 22
+    Assert-Restored
+    Write-Host 'PASS: Arm 4a 21x2, sparse/None/default/zero overlay, preflight, rollback, retry and cleanup'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }

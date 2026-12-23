@@ -119,10 +119,16 @@ keeps the existing PPM tool unchanged. This flag does not modify JVM options.
 - Qualification: `spring_petclinic:loops=2 spring_petclinic:concurrency_trace=1 spring_petclinic:paired_pmu=1 global:trace_filemode=1` (S1 untraced, D1 traced).
 - Separate scoring plan: `spring_petclinic:loops=5 spring_petclinic:concurrency_trace=0 spring_petclinic:paired_pmu=0`. Report S1 separately and average S2–S5.
 
-The tool requires English `powercfg /qh` output and all 21 AC settings to be
-readable on both the active scheme and Best Performance overlay **before** any
-write. It keeps autonomous control enabled. Missing settings, a failed write,
-incorrect readback or an end-of-run mismatch invalidate the run. Check the
+The tool requires English `powercfg /qh` output and all 21 AC settings on the
+active scheme. Before writing, it matches the Best Performance overlay by GUID
+and checks the presence of user `ACSettingIndex` overrides. An omitted setting
+or explicit `None` is allowed only if there is no stored AC override. See
+`ppm_original.json` for the distinction between absent, default and stored values.
+On restore it removes only temporary AC indices and checks both the original
+values and override presence. A read error, conflicting evidence, failed write,
+or fewer than 21 matching values on **either** layer after apply or at the end
+invalidates the run. Failed applies attempt a `ppm_arm4a_failure` diagnostic copy.
+Check the
 `ppm_core_parking_epp_sched` directory for `ppm_{before,after,end,restored}.txt`
 and the corresponding `ppm_overlay_*` files. The tool snapshots original values
 in `hobl_bin\ppm_arm4a.pending.json` before applying the policy. Recovery uses

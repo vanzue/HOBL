@@ -86,10 +86,21 @@ class Tool(Scenario):
             logging.info('%s: Arm 4a (21 AC settings, scheme and overlay)', self.module)
         else:
             args += f' -CpMinCores {self._cp_min_cores} -Epp {self._epp} -SchedPolicy {self._sched_policy}'
-        output = self._call(["powershell.exe", args])
-        self._applied = True
-        if self.arm4a == '1' and (not isinstance(output, str) or 'PPM ARM4A APPLIED:' not in output):
-            self.error_fail('Missing Arm 4a apply confirmation')
+        try:
+            output = self._call(["powershell.exe", args])
+            self._applied = True
+            if self.arm4a == '1' and (not isinstance(output, str) or 'PPM ARM4A APPLIED:' not in output):
+                self.error_fail('Missing Arm 4a apply confirmation')
+        except Exception:
+            # A failed testBeginCallback skips HOBL's normal data collection.
+            if self.arm4a == '1':
+                try:
+                    self.scenario._copy_data_from_remote(
+                        self.scenario.result_dir + '\\ppm_arm4a_failure',
+                        source=self.scenario.dut_data_path + '\\' + self.module)
+                except Exception:
+                    logging.exception('Unable to collect Arm 4a preflight diagnostics')
+            raise
 
     def _restore(self, fail_on_exception=True):
         if not self._is_windows or not self._applied:

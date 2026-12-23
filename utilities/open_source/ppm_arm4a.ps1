@@ -43,36 +43,78 @@ function Assert-ActivePolicy([string]$Scheme) {
     }
 }
 
-function Read-Layer([string]$Layer, [string]$File) {
+# A powercfg value can come from a default rather than a user AC override.
+# Inspect the same per-user store as the sweep. Never delete a scheme, setting
+# key, DC value or default; only undo an AC index absent in the saved state.
+$overlayRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$overlay"
+function Get-OverlayIndex([guid]$Id) {
+    $root = Get-Item -LiteralPath $overlayRoot -ErrorAction Stop
+    $key = $root.OpenSubKey("$subProc\$Id")
+    if ($null -eq $key) { return $null }
+    try {
+        if ($key.GetValueNames() -notcontains 'ACSettingIndex') { return $null }
+        if ($key.GetValueKind('ACSettingIndex') -ne 'DWord') { throw "Invalid overlay AC type: $Id" }
+        return $key.GetValue('ACSettingIndex')
+    } finally { $key.Dispose() }
+}
+
+function Undo-TemporaryIndex([guid]$Id, [int]$Applied) {
+    $current = Get-OverlayIndex $Id
+    if ($null -eq $current) { return }
+    if ($current -ne $Applied) { throw "Unexpected temporary overlay index: $Id" }
+    Remove-ItemProperty -LiteralPath "$overlayRoot\$subProc\$Id" -Name ACSettingIndex -ErrorAction Stop
+}
+
+function Read-Layer([string]$Layer, [string]$File, $Base) {
     $lines = Invoke-PowerCfg /qh $Layer $subProc
     $lines | Set-Content -LiteralPath (Join-Path $dataDir $File) -Encoding utf8
     $text = $lines -join "`n"
     if ($text -notmatch "Power Scheme GUID:\s*$Layer\b") { throw "Unexpected scheme in $File" }
+    if ($text -notmatch "Subgroup GUID:\s*$subProc\b") { throw "Unexpected subgroup in $File" }
+    $byId = @{}
+    if ($Base) { foreach ($name in $targets.Keys) { $byId.Add($Base[$name].id, $name) } }
     $values = @{}
-    foreach ($block in ($text -split 'Power Setting GUID:')) {
-        if ($block -notmatch '^\s*([a-f0-9-]{36})') { continue }
+    foreach ($block in (($text -split 'Power Setting GUID:') | Select-Object -Skip 1)) {
+        if ($block -notmatch '^\s*([a-f0-9-]{36})') { throw "Malformed setting in $File" }
         $id = ([guid]$Matches[1]).ToString()
-        if ($block -notmatch 'GUID Alias:\s*(\w+)') { continue }
-        $name = $Matches[1]
-        if (!$targets.Contains($name)) { continue }
-        if ($block -notmatch 'Current AC Power Setting Index:\s*0x([a-f0-9]+)') { throw "Missing AC index for $name in $File" }
-        $values.Add($name, @{ id = $id; value = [Convert]::ToInt32($Matches[1], 16) })
+        $name = if ($block -match 'GUID Alias:\s*(\w+)') { $Matches[1] }
+        if ($Base -and $byId.ContainsKey($id)) {
+            if ($name -and $name -ne $byId[$id]) { throw "Mismatched alias for $id in $File" }
+            $name = $byId[$id]
+        } elseif (!$name -or !$targets.Contains($name)) { continue }
+        elseif ($Base) { throw "Mismatched GUID for $name in $File" }
+        # Windows PowerShell 5.1 serializes an if with no output as {}, not null.
+        $value = $null
+        if ($block -match '(?m)Current AC Power Setting Index:\s*0x([a-f0-9]+)\s*$') {
+            $value = [Convert]::ToInt32($Matches[1], 16)
+        } elseif (!$Base -or $block -notmatch '(?m)Current AC Power Setting Index:\s*None\s*$') {
+            throw "Missing AC index for $name in $File"
+        }
+        $values.Add($name, @{ id = $id; value = $value })
     }
-    # Never create an override whose previous value we cannot restore.
+    if (!$values.Count) { throw "No recognized processor settings in $File" }
     foreach ($name in $targets.Keys) {
-        if (!$values.ContainsKey($name)) { throw "Missing $name in $File" }
+        if ($values.ContainsKey($name)) { continue }
+        if (!$Base) { throw "Missing $name in $File" }
+        $values.Add($name, @{ id = $Base[$name].id; value = $null })
     }
     return $values
 }
 
 function Read-Policy([string]$Scheme, [string]$Phase) {
     $base = Read-Layer $Scheme "ppm_$Phase.txt"
-    $mode = Read-Layer $overlay "ppm_overlay_$Phase.txt"
-    $seen = @{}
-    foreach ($name in $targets.Keys) {
-        $id = $base[$name].id
-        if ($mode[$name].id -ne $id) { throw "Mismatched GUID for $name" }
-        $seen.Add($id, $name)
+    $mode = Read-Layer $overlay "ppm_overlay_$Phase.txt" $base
+    $absent = @($targets.Keys | Where-Object { $null -eq $mode[$_].value })
+    Write-Host "PPM ARM4A snapshot ${Phase}: absent overlay AC ($($absent.Count)): $($absent -join ',')"
+    if ($Phase -in 'before', 'restored') {
+        foreach ($name in $targets.Keys) {
+            $entry = $mode[$name]
+            $stored = Get-OverlayIndex $entry.id
+            if ($null -ne $stored -and ($null -eq $entry.value -or $stored -ne $entry.value)) {
+                throw "Overlay registry/powercfg disagree for $name"
+            }
+            $entry.stored = $null -ne $stored
+        }
     }
     return @{ scheme = $base; overlay = $mode }
 }
@@ -81,7 +123,8 @@ function Assert-Values($Actual, $Expected) {
     foreach ($row in $Expected) {
         foreach ($side in 'scheme', 'overlay') {
             $v = $Actual[$side][$row.name]
-            if ($v.id -ne $row.id -or $v.value -ne $row.$side) {
+            if ($v.id -ne $row.id -or $v.value -ne $row.$side -or
+                ($side -eq 'overlay' -and $null -ne $row.overlayStored -and $v.stored -ne $row.overlayStored)) {
                 throw "Arm 4a $side $($row.name): expected $($row.$side), observed $($v.value)"
             }
         }
@@ -100,7 +143,10 @@ function Restore-Policy([switch]$CheckEnd) {
     if ($saved.overlayGuid -ne $overlay -or $saved.settings.Count -ne $targets.Count) { throw 'Invalid recovery record' }
     $names = @{}; $ids = @{}
     foreach ($row in $saved.settings) {
-        if (!$targets.Contains($row.name) -or $null -eq $row.scheme -or $null -eq $row.overlay) {
+        # Older journals have complete numeric values and no presence flag.
+        if (!$targets.Contains($row.name) -or $null -eq $row.scheme -or
+            ($null -ne $row.overlayStored -and $row.overlayStored -isnot [bool]) -or
+            ($null -eq $row.overlay -and $false -ne $row.overlayStored)) {
             throw 'Incomplete recovery record'
         }
         $names.Add($row.name, $true)
@@ -118,7 +164,11 @@ function Restore-Policy([switch]$CheckEnd) {
         foreach ($side in 'scheme', 'overlay') {
             $layer = if ($side -eq 'scheme') { $scheme } else { $overlay }
             try {
-                Invoke-PowerCfg /setacvalueindex $layer $subProc ([guid]$row.id) ([int]$row.$side) | Out-Null
+                if ($side -eq 'overlay' -and $false -eq $row.overlayStored) {
+                    Undo-TemporaryIndex $row.id $targets[$row.name]
+                } else {
+                    Invoke-PowerCfg /setacvalueindex $layer $subProc ([guid]$row.id) ([int]$row.$side) | Out-Null
+                }
             } catch { $errors += $_.Exception.Message }
         }
     }
@@ -131,7 +181,7 @@ function Restore-Policy([switch]$CheckEnd) {
     if ($errors) { throw ($errors -join '; ') }
     Assert-Values $actual $saved.settings
     Remove-Item -LiteralPath $journal -Force
-    Write-Host 'PPM ARM4A RESTORED: 21 scheme and 21 overlay AC values verified'
+    Write-Host 'PPM ARM4A RESTORED: 21 scheme and 21 overlay AC states verified'
     if ($endError) { throw "Arm 4a end check failed before restoration: $endError" }
 }
 
@@ -145,8 +195,10 @@ Assert-ActivePolicy $scheme
 $before = Read-Policy $scheme 'before'
 $original = foreach ($name in $targets.Keys) {
     @{ name = $name; id = $before.scheme[$name].id
-       scheme = $before.scheme[$name].value; overlay = $before.overlay[$name].value }
+       scheme = $before.scheme[$name].value; overlay = $before.overlay[$name].value
+       overlayStored = $before.overlay[$name].stored }
 }
+$original | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $dataDir 'ppm_original.json') -Encoding utf8
 $desired = Get-DesiredValues $original
 # File.Move fails rather than overwriting an existing recovery record.
 $tmp = "$journal.$PID.tmp"

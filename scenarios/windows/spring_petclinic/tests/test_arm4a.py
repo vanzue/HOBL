@@ -48,10 +48,24 @@ class PowerToolTests(unittest.TestCase):
         fresh.cleanup()
         self.assertIn("ppm_arm4a.ps1' -Action Restore", fresh._call.call_args.args[0][1])
 
+    def test_failed_apply_recovers_only_ppm_data_without_masking_failure(self):
+        for copy_error in (None, OSError('copy failed')):
+            t = self.tool(arm4a='1')
+            scenario = SimpleNamespace(dut_data_path=r'C:\hobl_data', result_dir=r'D:\run',
+                                       _copy_data_from_remote=Mock(side_effect=copy_error))
+            t.initCallback(scenario)
+            t._call.side_effect = ValueError('failed apply')
+            with patch('logging.exception') as log, self.assertRaisesRegex(ValueError, 'failed apply'):
+                t.testBeginCallback()
+            scenario._copy_data_from_remote.assert_called_once_with(
+                r'D:\run\ppm_arm4a_failure', source=r'C:\hobl_data\ppm_core_parking_epp_sched')
+            self.assertEqual(log.called, copy_error is not None)
+            self.assertFalse(t._applied)
+
     def test_missing_confirmation_fails_and_cleanup_requests_restore(self):
         for begin, end in [('', ''), ('PPM ARM4A APPLIED: verified', '')]:
             t = self.tool(arm4a='1')
-            t.initCallback(None)
+            t.initCallback(Mock(result_dir='dest', dut_data_path='source'))
             t._call.side_effect = [begin, end, '']
             with self.assertRaises(ValueError):
                 t.testBeginCallback()
