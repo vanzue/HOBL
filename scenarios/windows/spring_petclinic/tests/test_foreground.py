@@ -9,13 +9,13 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 
 
-def scenario(value, *, cold=False, verify='0'):
+def scenario(value, *, cold=False, verify='0', drive='', found='D:', stage='STAGED D:', staged=True):
     core, app, params = (ModuleType(name) for name in ('core', 'core.app_scenario', 'core.parameters'))
     core.app_scenario = app
     app.Scenario = type('Scenario', (), {'setUp': lambda self: None})
     params.Params = Mock()
     params.Params.get.side_effect = lambda _, key: {
-        'platform': 'windows', 'loops': '2', 'foreground': value, 'verify_cases': verify}[key]
+        'platform': 'windows', 'loops': '2', 'foreground': value, 'verify_cases': verify, 'workload_drive': drive}[key]
     source = Path(__file__).resolve().parents[1] / 'spring_petclinic.py'
     spec = importlib.util.spec_from_file_location('spring_petclinic', source)
     module = importlib.util.module_from_spec(spec)
@@ -28,12 +28,37 @@ def scenario(value, *, cold=False, verify='0'):
     obj.createPrepStatusControlFile = Mock()
     obj._upload = Mock()
     obj._copy_data_from_remote = Mock()
+    obj._remote_make_dir = Mock()
+    obj._check_remote_file_exists = Mock(return_value=staged)
     obj._call = Mock()
+    if drive:
+        obj._call.side_effect = [found, stage]
     obj.setUp()
     return obj
 
 
 class ForegroundTests(unittest.TestCase):
+    def test_devdrive_isolated_cache_and_background(self):
+        for cold, staged in ((True, False), (False, False), (False, True)):
+            obj = scenario('0', cold=cold, staged=staged, drive='devdrive', verify='1')
+            obj.checkPrepStatus.assert_called_once_with(['spring_petclinic9_drive_D_verified'])
+            if cold or not staged:
+                obj.createPrepStatusControlFile.assert_called_once_with('9_drive_D_verified')
+            else:
+                obj.createPrepStatusControlFile.assert_not_called()
+            obj._call.side_effect = ['CASES VALID S1', 'CASES VALID S2']
+            obj.runTest()
+            for call in obj._call.call_args_list[-2:]:
+                self.assertIn('spring_petclinic_run.ps1', call.args[0][1])
+                self.assertTrue(call.args[0][1].endswith('-WorkloadDrive D:'))
+
+    def test_devdrive_rejects_missing_ambiguous_or_failed_staging(self):
+        for bad in ('', 'D:\\foo', 'D:\nE:', None):
+            with self.assertRaises(RuntimeError):
+                scenario('0', drive='devdrive', found=bad)
+        with self.assertRaises(RuntimeError):
+            scenario('0', cold=True, drive='devdrive', stage='')
+
     def test_default_launch(self):
         obj = scenario('0')
         obj.runTest()

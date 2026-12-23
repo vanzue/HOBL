@@ -5,6 +5,7 @@ param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
     [int]$evidenceLoop = 0,
+    [string]$WorkloadDrive = '',
     [object]$foregroundMonitor
 )
 
@@ -99,7 +100,16 @@ $Env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";
 $jdkVersion = "25.0.5.103"
 $expectedCommit = "1a87d2987d2cb7bd4247859db286b068cad1c40c"
 $checkoutDir = "$scriptDrive\spring-petclinic"
-$javaHome = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\JDK\$jdkVersion\hotspot\MSI" -Name Path -ErrorAction SilentlyContinue
+$repo = "$scriptDrive\temp\m2-spring-petclinic"
+if ($WorkloadDrive) {
+    $workload = & "$PSScriptRoot\spring_petclinic_workload.ps1" -WorkloadDrive $WorkloadDrive
+    if (-not $workload) { throw ' ERROR - Missing Dev Drive layout' }
+    $checkoutDir = $workload.Checkout
+    $repo = $workload.Repository
+    $javaHome = $workload.Runtime
+} else {
+    $javaHome = Get-ItemPropertyValue -Path "HKLM:\SOFTWARE\Microsoft\JDK\$jdkVersion\hotspot\MSI" -Name Path -ErrorAction SilentlyContinue
+}
 
 try {
     if (-not $javaHome -or -not (Test-Path -LiteralPath "$javaHome\bin\java.exe" -PathType Leaf)) {
@@ -128,7 +138,7 @@ try {
     Set-Location -LiteralPath $checkoutDir -ErrorAction Stop
 } catch {
     " ERROR - $($_.Exception.Message)" | log
-    " ERROR - Re-prep required: delete $scriptDrive\hobl_bin\prep_status\spring_petclinic9 on the DUT and re-run." | log
+    " ERROR - Re-prep the selected PetClinic workspace before retrying." | log
     Exit 1
 }
 
@@ -144,7 +154,7 @@ if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" clean *> $mavenCleanLog
+.\mvnw.cmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
@@ -160,10 +170,10 @@ $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuff
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" "-DskipTests" package *> $mavenBuildLog
+    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
 }
 if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
+    " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Check the prepared cache at $repo" | log
     Exit 1
 }
 
@@ -182,10 +192,10 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$scriptDrive\temp\m2-spring-petclinic" test *> $mavenTestLog
+    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
 }
 if ($LASTEXITCODE -ne 0) {
-    " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $scriptDrive\temp\m2-spring-petclinic" | log
+    " ERROR - Offline test failed. See $mavenTestLog for Maven output. Check the prepared cache at $repo" | log
     Exit 1
 }
 Write-RunPhaseMarker "phase.run_test.end"
