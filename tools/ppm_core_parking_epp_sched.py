@@ -27,8 +27,11 @@ class Tool(Scenario):
 
     Params.setDefault(module, 'arm4a', '0', desc='Apply the full Arm 4a AC policy; requires Best Performance.', valOptions=['0', '1'])
 
+    Params.setDefault(module, 'recover_22440', '0', desc='Verify and recover the pinned 22440 AC snapshot before Arm 4a.', valOptions=['0', '1'])
+
     # Get parameters
     arm4a = Params.get(module, 'arm4a')
+    recover_22440 = Params.get(module, 'recover_22440')
     cp_min_cores = Params.get(module, 'cp_min_cores')
     epp = Params.get(module, 'epp')
     sched_policy = Params.get(module, 'sched_policy')
@@ -64,6 +67,8 @@ class Tool(Scenario):
 
         if self.arm4a not in ('0', '1'):
             self.error_fail('arm4a must be 0 or 1')
+        if self.recover_22440 not in ('0', '1') or (self.recover_22440 == '1' and self.arm4a != '1'):
+            self.error_fail('recover_22440 requires Arm 4a')
         if self.arm4a == '1':
             if (self._cp_min_cores, self._epp, self._sched_policy) != (100, 0, 2):
                 self.error_fail('Arm 4a requires cp_min_cores=100, epp=0, sched_policy=2')
@@ -84,6 +89,8 @@ class Tool(Scenario):
         args = f'-NoProfile -ExecutionPolicy Bypass -File "{self._script_path}" -Action Apply'
         if self.arm4a == '1':
             logging.info('%s: Arm 4a (21 AC settings, scheme and overlay)', self.module)
+            if self.recover_22440 == '1':
+                args += ' -Recover22440'
         else:
             args += f' -CpMinCores {self._cp_min_cores} -Epp {self._epp} -SchedPolicy {self._sched_policy}'
         try:
@@ -91,6 +98,8 @@ class Tool(Scenario):
             self._applied = True
             if self.arm4a == '1' and (not isinstance(output, str) or 'PPM ARM4A APPLIED:' not in output):
                 self.error_fail('Missing Arm 4a apply confirmation')
+            if self.recover_22440 == '1' and 'PPM ARM4A RECOVERED 22440:' not in output:
+                self.error_fail('Missing 22440 recovery confirmation')
         except Exception:
             # A failed testBeginCallback skips HOBL's normal data collection.
             if self.arm4a == '1':

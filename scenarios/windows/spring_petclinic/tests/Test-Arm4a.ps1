@@ -29,11 +29,10 @@ function Mock-Index([guid]$Id) {
     if ($mock.denyRead) { throw 'Denied registry read' }
     return $mock.config[$modeId][$Id.ToString()]
 }
-function Mock-Remove([string]$LiteralPath, [string]$Name) {
+function Mock-Remove([guid]$Id) {
     Assert-True (Test-Path -LiteralPath $pending) 'Delete before journal commit'
-    Assert-True ($Name -eq 'ACSettingIndex' -and $LiteralPath.Contains($modeId)) 'Unexpected deletion'
     if ($mock.denyRemove) { throw 'Denied removal' }
-    $mock.config[$modeId].Remove(($LiteralPath -split '\\')[-1])
+    $mock.config[$modeId].Remove($Id.ToString())
 }
 function Mock-PowerCfg {
     $global:LASTEXITCODE = 0
@@ -80,8 +79,8 @@ try {
     $text = [IO.File]::ReadAllText($source).Replace('powercfg.exe', 'Mock-PowerCfg').Replace('Get-ItemPropertyValue', 'Mock-Overlay')
     $text = $text -replace 'Start-Sleep -Seconds \d+', ''
     $text = $text -replace '(?s)function Get-OverlayIndex.*?\r?\n}', 'function Get-OverlayIndex([guid]$Id) { Mock-Index $Id }'
-    $text = $text.Replace('Remove-ItemProperty', 'Mock-Remove')
-    Assert-True ($text -notmatch 'powercfg\.exe|Get-ItemPropertyValue|Remove-ItemProperty|OpenSubKey') 'Missing mock'
+    $text = $text -replace '(?s)function Clear-OverlayIndex.*?\r?\n}\r?\n\r?\nfunction Undo-', 'function Clear-OverlayIndex([guid]$Id) { Mock-Remove $Id }\nfunction Undo-'.Replace('\n', "`n")
+    Assert-True ($text -notmatch 'powercfg\.exe|Get-ItemPropertyValue|Remove-ItemProperty|OpenSubKey|powrprof.dll|Add-Type') 'Missing mock'
     [IO.File]::WriteAllText($tool, $text)
     # Independent oracle: extract only the four cumulative maps from the original sweep. Never execute it.
     $s = [IO.File]::ReadAllText($sweep)

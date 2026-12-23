@@ -48,6 +48,24 @@ class PowerToolTests(unittest.TestCase):
         fresh.cleanup()
         self.assertIn("ppm_arm4a.ps1' -Action Restore", fresh._call.call_args.args[0][1])
 
+    def test_recovery_is_explicit_and_verified_before_run(self):
+        tool = self.tool(recover_22440='1')
+        with self.assertRaises(ValueError):
+            tool.initCallback(None)
+        tool._upload.assert_not_called()
+        for valid in (False, True):
+            t = self.tool(arm4a='1', recover_22440='1')
+            t.initCallback(Mock(result_dir='dest', dut_data_path='source'))
+            t._call.return_value = ('PPM ARM4A RECOVERED 22440: ok\n' if valid else '') + 'PPM ARM4A APPLIED: ok'
+            if valid:
+                t.testBeginCallback()
+            else:
+                with self.assertRaises(ValueError):
+                    t.testBeginCallback()
+            self.assertTrue(t._call.call_args.args[0][1].endswith('-Action Apply -Recover22440'))
+            t.cleanup()
+            self.assertTrue(t._call.call_args.args[0][1].endswith('-Action Restore'))
+
     def test_failed_apply_recovers_only_ppm_data_without_masking_failure(self):
         for copy_error in (None, OSError('copy failed')):
             t = self.tool(arm4a='1')

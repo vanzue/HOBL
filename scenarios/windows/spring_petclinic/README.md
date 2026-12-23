@@ -121,7 +121,8 @@ keeps the existing PPM tool unchanged. This flag does not modify JVM options.
 
 The tool requires English `powercfg /qh` output and all 21 AC settings on the
 active scheme. Before writing, it matches the Best Performance overlay by GUID
-and checks the presence of user `ACSettingIndex` overrides. An omitted setting
+and checks `OverrideACSettingIndex` under that setting's `DefaultPowerSchemeValues`
+for this overlay, not the user scheme's `ACSettingIndex`. An omitted setting
 or explicit `None` is allowed only if there is no stored AC override. See
 `ppm_original.json` for the distinction between absent, default and stored values.
 On restore it removes only temporary AC indices and checks both the original
@@ -134,6 +135,15 @@ and the corresponding `ppm_overlay_*` files. The tool snapshots original values
 in `hobl_bin\ppm_arm4a.pending.json` before applying the policy. Recovery uses
 `ppm_arm4a.ps1 -Action Restore`; a pending record blocks another apply until
 restoration is verified. Do not delete the record to bypass this check.
+
+The Windows-specific `PowerRestoreACDefaultIndex` export clears a single
+verified temporary override through the power service. It is not a stable
+public SDK contract. No global power reset or direct registry writes are used.
+Version 2 journals include runtime-override presence. The exceptional opt-in
+`ppm_core_parking_epp_sched:recover_22440=1` is only for the known legacy
+failure. It checks the volume, scheme, original snapshot fingerprint and live
+values, restores the old numeric values and clears the seven previously absent
+AC overrides. A mismatch blocks the run. Do not reuse it for other journals.
 
 Policy readback is not a frequency measurement. Validate cycle and instruction
 coverage in the relevant ETL dispatches before comparing effective GHz or CPI;

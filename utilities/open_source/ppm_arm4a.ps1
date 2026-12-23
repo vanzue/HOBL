@@ -1,7 +1,8 @@
 # Copyright (c) Microsoft. All rights reserved.
 # Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
-param([Parameter(Mandatory)][ValidateSet('Apply', 'Finish', 'Restore')][string]$Action)
+param([Parameter(Mandatory)][ValidateSet('Apply', 'Finish', 'Restore')][string]$Action,
+      [switch]$Recover22440)
 
 $ErrorActionPreference = 'Stop'
 $subProc = '54533251-82be-4824-96c1-47b60b740d00'
@@ -43,26 +44,45 @@ function Assert-ActivePolicy([string]$Scheme) {
     }
 }
 
-# A powercfg value can come from a default rather than a user AC override.
-# Inspect the same per-user store as the sweep. Never delete a scheme, setting
-# key, DC value or default; only undo an AC index absent in the saved state.
-$overlayRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$overlay"
+# For an overlay, powercfg uses PowerWriteACDefaultIndex, not the user scheme
+# ACSettingIndex. Read the runtime override separately from OEM/OS defaults.
 function Get-OverlayIndex([guid]$Id) {
-    $root = Get-Item -LiteralPath $overlayRoot -ErrorAction Stop
-    $key = $root.OpenSubKey("$subProc\$Id")
+    $root = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerSettings\$subProc\$Id" -ErrorAction Stop
+    $key = $root.OpenSubKey("DefaultPowerSchemeValues\$overlay")
     if ($null -eq $key) { return $null }
     try {
-        if ($key.GetValueNames() -notcontains 'ACSettingIndex') { return $null }
-        if ($key.GetValueKind('ACSettingIndex') -ne 'DWord') { throw "Invalid overlay AC type: $Id" }
-        return $key.GetValue('ACSettingIndex')
+        if ($key.GetValueNames() -notcontains 'OverrideACSettingIndex') { return $null }
+        if ($key.GetValueKind('OverrideACSettingIndex') -ne 'DWord') { throw "Invalid overlay AC type: $Id" }
+        return $key.GetValue('OverrideACSettingIndex')
     } finally { $key.Dispose() }
+}
+
+# Windows-specific PowrProf export: clear ONE runtime AC override through
+# the power service. No direct registry edits, global reset or DC changes.
+function Clear-OverlayIndex([guid]$Id) {
+    if (!('Arm4aPower' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Arm4aPower {
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("powrprof.dll", ExactSpelling=true)]
+    public static extern uint PowerRestoreACDefaultIndex(IntPtr root, ref Guid scheme,
+        ref Guid subgroup, ref Guid setting, uint reserved);
+}
+'@
+    }
+    $layer = [guid]$overlay; $sub = [guid]$subProc
+    $rc = [Arm4aPower]::PowerRestoreACDefaultIndex([IntPtr]::Zero, [ref]$layer, [ref]$sub, [ref]$Id, 0)
+    if ($rc) { throw "AC restore API failed for $Id ($rc)" }
 }
 
 function Undo-TemporaryIndex([guid]$Id, [int]$Applied) {
     $current = Get-OverlayIndex $Id
     if ($null -eq $current) { return }
     if ($current -ne $Applied) { throw "Unexpected temporary overlay index: $Id" }
-    Remove-ItemProperty -LiteralPath "$overlayRoot\$subProc\$Id" -Name ACSettingIndex -ErrorAction Stop
+    Clear-OverlayIndex $Id
+    if ($null -ne (Get-OverlayIndex $Id)) { throw "Overlay override remains: $Id" }
 }
 
 function Read-Layer([string]$Layer, [string]$File, $Base) {
@@ -106,7 +126,7 @@ function Read-Policy([string]$Scheme, [string]$Phase) {
     $mode = Read-Layer $overlay "ppm_overlay_$Phase.txt" $base
     $absent = @($targets.Keys | Where-Object { $null -eq $mode[$_].value })
     Write-Host "PPM ARM4A snapshot ${Phase}: absent overlay AC ($($absent.Count)): $($absent -join ',')"
-    if ($Phase -in 'before', 'restored') {
+    if ($Phase -in 'before', 'restored', 'legacy', 'recovered') {
         foreach ($name in $targets.Keys) {
             $entry = $mode[$name]
             $stored = Get-OverlayIndex $entry.id
@@ -137,15 +157,79 @@ function Get-DesiredValues($Original) {
     }
 }
 
+function Get-Fingerprint([string]$Text) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-', '') }
+    finally { $hash.Dispose() }
+}
+
+# Only the explicit migration can consume 22440's legacy journal. Its
+# overlayStored flags described the wrong store. Pin the original AC data,
+# volume and active scheme instead of treating 22440's residue as a baseline.
+function Repair-22440([string]$Scheme) {
+    $vol = (Get-Volume -DriveLetter D -ErrorAction Stop).Path
+    if ($vol -notmatch 'Volume\{([0-9a-f-]{36})\}' -or
+        (Get-Fingerprint $Matches[1].ToLowerInvariant()) -ne '894751e0921ab61d7c4122c3137e8f3d7756351b04bed36aec6c4324fb806f67' -or
+        $Scheme -ne '381b4222-f694-41f0-9685-ff5bb260df2e') { throw 'Wrong recovery volume or scheme' }
+    $live = Read-Policy $Scheme 'legacy'
+    $hasJournal = Test-Path -LiteralPath $journal
+    if ($hasJournal) {
+        $old = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+        if ($old.version -or $old.overlayGuid -ne $overlay -or $old.schemeGuid -ne $Scheme -or
+            $old.settings.Count -ne 21) { throw 'Unexpected recovery journal' }
+        $rows = $old.settings
+    } else {
+        # A missing journal is safe only if all live values already match the original.
+        $rows = foreach ($name in $targets.Keys) {
+            @{name=$name; id=$live.scheme[$name].id; scheme=$live.scheme[$name].value; overlay=$live.overlay[$name].value}
+        }
+    }
+    $canonical = foreach ($r in $rows) { "$($r.name):$($r.id):$($r.scheme):$($r.overlay)" }
+    if ((Get-Fingerprint ($canonical -join ';')) -ne 'a206ced41edf60e6e3f0a1ce109a3802464de5e52d69141b113c3429ba6e3ae4') {
+        throw 'No matching 22440 baseline; refusing recovery'
+    }
+    foreach ($r in $rows) {
+        $n = $r.name; $v = $live.overlay[$n]
+        if ($live.scheme[$n].id -ne $r.id -or $live.scheme[$n].value -ne $r.scheme -or
+            ($v.value -ne $r.overlay -and ($v.value -ne $targets[$n] -or !$v.stored))) {
+            throw "22440 recovery: unexpected state for $n"
+        }
+    }
+    if ($hasJournal) {
+        Copy-Item -LiteralPath $journal -Destination (Join-Path $dataDir 'ppm_legacy_journal.json')
+        $repairErrors = @()
+        foreach ($r in $rows) {
+            if ($live.overlay[$r.name].value -eq $r.overlay) { continue }
+            try {
+                if ((Get-OverlayIndex $r.id) -ne $targets[$r.name]) { throw "Overlay drift: $($r.name)" }
+                if ($null -eq $r.overlay) { Undo-TemporaryIndex $r.id $targets[$r.name] }
+                else { Invoke-PowerCfg /setacvalueindex $overlay $subProc $r.id ([int]$r.overlay) | Out-Null }
+            } catch { $repairErrors += $_.Exception.Message }
+        }
+        if ((Get-ActiveScheme) -ne $Scheme) { throw 'Active scheme changed during recovery' }
+        Invoke-PowerCfg /setactive $Scheme | Out-Null
+        Start-Sleep -Seconds 1
+        $restored = Read-Policy $Scheme 'recovered'
+        if ($repairErrors) { throw ($repairErrors -join '; ') }
+        foreach ($r in $rows) {
+            # The old storage metadata was unreliable. Verify actual AC state including null.
+            $r.PSObject.Properties.Remove('overlayStored')
+        }
+        Assert-Values $restored $rows
+        Remove-Item -LiteralPath $journal -Force
+    }
+    Write-Host 'PPM ARM4A RECOVERED 22440: original 21+21 AC states verified'
+}
+
 function Restore-Policy([switch]$CheckEnd) {
     $saved = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+    if ($saved.version -ne 2) { throw 'Legacy journal requires explicit verified recovery' }
     $scheme = ([guid]$saved.schemeGuid).ToString()
     if ($saved.overlayGuid -ne $overlay -or $saved.settings.Count -ne $targets.Count) { throw 'Invalid recovery record' }
     $names = @{}; $ids = @{}
     foreach ($row in $saved.settings) {
-        # Older journals have complete numeric values and no presence flag.
         if (!$targets.Contains($row.name) -or $null -eq $row.scheme -or
-            ($null -ne $row.overlayStored -and $row.overlayStored -isnot [bool]) -or
+            $row.overlayStored -isnot [bool] -or
             ($null -eq $row.overlay -and $false -ne $row.overlayStored)) {
             throw 'Incomplete recovery record'
         }
@@ -189,9 +273,10 @@ if ($Action -eq 'Restore' -and !(Test-Path -LiteralPath $journal)) { return }
 New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
 if ($Action -eq 'Restore') { Restore-Policy; return }
 if ($Action -eq 'Finish') { Restore-Policy -CheckEnd; return }
-if (Test-Path -LiteralPath $journal) { throw "Pending Arm 4a restore: $journal" }
 $scheme = Get-ActiveScheme
 Assert-ActivePolicy $scheme
+if ($Recover22440) { Repair-22440 $scheme; Assert-ActivePolicy $scheme }
+if (Test-Path -LiteralPath $journal) { throw "Pending Arm 4a restore: $journal" }
 $before = Read-Policy $scheme 'before'
 $original = foreach ($name in $targets.Keys) {
     @{ name = $name; id = $before.scheme[$name].id
@@ -202,7 +287,7 @@ $original | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $dataD
 $desired = Get-DesiredValues $original
 # File.Move fails rather than overwriting an existing recovery record.
 $tmp = "$journal.$PID.tmp"
-@{ schemeGuid = $scheme; overlayGuid = $overlay; settings = $original } |
+@{ version = 2; schemeGuid = $scheme; overlayGuid = $overlay; settings = $original } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding utf8
 [IO.File]::Move($tmp, $journal)
 try {
