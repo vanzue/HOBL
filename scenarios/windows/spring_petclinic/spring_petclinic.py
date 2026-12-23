@@ -92,8 +92,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if arm4a not in (None, '', '0', '1'):
             raise ValueError('arm4a must be 0 or 1')
         if arm4a == '1':
-            if not self.paired_ac or self.core_freq_unlock or affinity_mask or thread_pin:
-                raise ValueError('Arm 4a requires unpinned paired_ac, not core_freq_unlock')
+            if not self.paired_ac or self.core_freq_unlock or affinity_mask:
+                raise ValueError('Arm 4a requires paired_ac without core_freq_unlock or affinity_mask')
+            if thread_pin and (self.concurrency_trace or thread_pin not in ('19:0x7FFFF', '19:0x783E0')):
+                raise ValueError('Arm 4a thread_pin is limited to untraced CPU19 scoring arms 1A and 1B')
             if self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
                 raise ValueError('Arm 4a diagnostics require loops=2 and paired_pmu=1')
         if self.core_freq_unlock:

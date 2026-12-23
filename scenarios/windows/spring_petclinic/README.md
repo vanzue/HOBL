@@ -112,12 +112,13 @@ per-window counter coverage before attributing time to CPI or frequency.
 
 Use the paired Windows settings above, including Best Performance, a foreground
 ReFS workspace and the PPM tool. Add `ppm_core_parking_epp_sched:arm4a=1`.
-Leave `thread_pin`, `affinity_mask` and `core_freq_unlock` unset. The latter
-runs a separate synthetic frequency sweep, not PetClinic. The default `arm4a=0`
-keeps the existing PPM tool unchanged. This flag does not modify JVM options.
+Leave `affinity_mask` and `core_freq_unlock` unset. The latter runs a separate
+synthetic frequency sweep, not PetClinic. The default `arm4a=0` keeps the
+existing PPM tool unchanged. This flag does not modify JVM options.
 
 - Qualification: `spring_petclinic:loops=2 spring_petclinic:concurrency_trace=1 spring_petclinic:paired_pmu=1 global:trace_filemode=1` (S1 untraced, D1 traced).
 - Separate scoring plan: `spring_petclinic:loops=5 spring_petclinic:concurrency_trace=0 spring_petclinic:paired_pmu=0`. Report S1 separately and average S2–S5.
+- Omit `thread_pin` for the default arm and all Arm 4a diagnostics. Only for the five-loop untraced placement comparison, use `spring_petclinic:thread_pin=19:0x7FFFF` (1A) or `spring_petclinic:thread_pin=19:0x783E0` (1B). Both use the existing agent to pin and raise main priority on CPU19. 1A permits siblings on CPUs 0–18; 1B restricts them to CPUs 5–9 and 15–18 and the runner process to all ten big cores. Validate `affinity.txt` and each JVM's `thread-pin-*.txt` every round. Do not attribute these combined interventions to frequency alone.
 
 The tool requires English `powercfg /qh` output and all 21 AC settings on the
 active scheme. Before writing, it matches the Best Performance overlay by GUID

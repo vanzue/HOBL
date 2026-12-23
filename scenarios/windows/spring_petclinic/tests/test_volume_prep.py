@@ -176,8 +176,31 @@ class VolumePrepTests(unittest.TestCase):
                 self.assertNotIn('core_freq_unlock', args)
                 self.assertEqual('-concurrencyTrace 1 -pairedPmu 1' in args, trace == '1' and i == 2)
 
+    def test_arm4a_scoring_placement_arms_only_change_the_pin(self):
+        for pin in ('', '19:0x7FFFF', '19:0x783E0'):
+            with self.subTest(pin=pin):
+                s = self._paired(arm4a='1', workspace_drive='D', thread_pin=pin, trace_filemode='0')
+                s.setUp()
+                files = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+                self.assertEqual('PetClinicPinAgent.java' in files, bool(pin))
+                self.assertNotIn('concurrency.jfc', files)
+                s._call = Mock(side_effect=[f'FOREGROUND VALID loop={i}' for i in range(1, 6)])
+                s.runTest()
+                self.assertEqual(s._call.call_count, 5)
+                for i, call in enumerate(s._call.call_args_list, 1):
+                    cmd = call.args[0][1]
+                    self.assertIn(f'-loop {i} -pairedAC 1', cmd)
+                    self.assertIn('-workspaceDrive D', cmd)
+                    self.assertEqual(cmd.count('-threadPin'), int(bool(pin)))
+                    if pin:
+                        self.assertTrue(cmd.endswith('-threadPin ' + pin))
+                    for arg in ('-affinityMask', '-concurrencyTrace', '-pairedPmu'):
+                        self.assertNotIn(arg, cmd)
+
     def test_arm4a_rejects_conflicting_plans_before_prep(self):
-        for opts in ({'paired_ac': '0'}, {'core_freq_unlock': '1'}, {'thread_pin': '19:783E0'},
+        for opts in ({'paired_ac': '0'}, {'core_freq_unlock': '1'}, {'thread_pin': '19:783C0'},
+                     {'thread_pin': '18:0x3FFFF'}, {'thread_pin': '19:0x783E0', 'loops': '2'},
+                     {'thread_pin': '19:0x7FFFF', 'concurrency_trace': '1', 'paired_pmu': '1', 'loops': '2'},
                      {'affinity_mask': '0xF8000'}, {'concurrency_trace': '1', 'loops': '2'},
                      {'concurrency_trace': '1', 'paired_pmu': '1', 'loops': '1'},
                      {'arm4a': 'true'}, {'tools': 'power_mode'}):
