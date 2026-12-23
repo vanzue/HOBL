@@ -97,6 +97,22 @@ public class H1Replay {
         }
     }
     static long utc(){Instant now=Instant.now();return now.getEpochSecond()*1_000_000_000L+now.getNano();}
+    // Bracket wall time with the same monotonic clock as the loop. Only sample
+    // outside both guard sleeps. Offline: QPC/ETL on Windows, XRRun/UTC on Mac.
+    static void anchors(long[] sample) {
+        for (int i=0;i<sample.length;i+=3) {
+            sample[i]=System.nanoTime();
+            sample[i+1]=utc();
+            sample[i+2]=System.nanoTime();
+        }
+    }
+    static void writeAnchors(Path out,long[] first,long[] last)throws IOException {
+        var lines=new StringBuilder("side\tleft_ns\tutc_ns\tright_ns");
+        for(long[] s:new long[][]{first,last})for(int i=0;i<s.length;i+=3)
+            lines.append('\n').append(s==first?"before":"after").append('\t').append(s[i])
+                 .append('\t').append(s[i+1]).append('\t').append(s[i+2]);
+        write(out.resolve("clock.tsv"),lines.toString());
+    }
     static void run(Path dir,Path out,String arm,boolean trace)throws Throwable{
         require(Set.of("A","B","C","D","Dp","smoke").contains(arm),"Unexpected arm");
         boolean smoke=arm.equals("smoke"),zip=smoke||arm.equals("B")||arm.startsWith("D"),live=smoke||arm.equals("C")||arm.startsWith("D");
@@ -106,29 +122,44 @@ public class H1Replay {
         byte[][] plain=new byte[COUNT][],result=new byte[COUNT][];
         var mx=ManagementFactory.getThreadMXBean();require(mx.isCurrentThreadCpuTimeSupported()&&mx.isThreadCpuTimeEnabled(),"CPU clock unavailable");
         var mac=trace&&System.getProperty("os.name").startsWith("Mac")?new Counters():null;
-        long[] before=new long[2],after=new long[2];if(mac!=null)mac.read(before);
+        long[] before=new long[2],after=new long[2];
+        long[] first=new long[3*17],last=new long[3*17];
         var event=trace?new Batch():null;long pid=ProcessHandle.current().pid();
         if(trace){event.arm=arm;event.classes=limit-from;event.pid=pid;require(event.isEnabled(),"JFR batch event disabled");}
-        long outerStart=utc();if(trace)Thread.sleep(35);
-        long start=utc();if(trace)event.begin();if(mac!=null)mac.read(before);
-        long cpu=mx.getCurrentThreadCpuTime();long t0=System.nanoTime();
+        // Link/initialize measurement helpers, never the workload, before the first guard.
+        // Prime the JFR sleep commit as well as the native counter call site.
+        for(int i=0;i<64;i++) {
+            if(mac!=null)mac.read(before);
+            require(mx.getCurrentThreadCpuTime()>=0,"CPU clock failed");
+            if(trace){event.begin();event.end();}
+        }
+        if(trace){Thread.sleep(2);Thread.sleep(2);anchors(first);}
+        long pre=System.nanoTime();if(trace)Thread.sleep(35);
+        long start=System.nanoTime();if(trace)event.begin();
+        long cpu=mx.getCurrentThreadCpuTime();if(mac!=null)mac.read(before);
+        long t0=System.nanoTime();
         for(int i=from;i<limit;i++){
             Item item=inputs[i];
             plain[i]=zip?inflate(z,item.compressed,item.plain.length):item.plain.clone();
             result[i]=live?transform.transform(loader,item.name,null,domain,plain[i]):item.expected.clone();
         }
-        long wall=System.nanoTime()-t0;cpu=mx.getCurrentThreadCpuTime()-cpu;
-        if(mac!=null)mac.read(after);if(trace)event.end();long end=utc();
-        if(trace)Thread.sleep(35);long outerEnd=utc();if(trace)event.commit();z.end();
+        long t1=System.nanoTime();
+        if(mac!=null)mac.read(after);cpu=mx.getCurrentThreadCpuTime()-cpu;
+        if(trace)event.end();long end=System.nanoTime();
+        if(trace)Thread.sleep(35);long post=System.nanoTime();
+        long wall=t1-t0;
+        if(trace){anchors(last);event.commit();writeAnchors(out,first,last);}
+        z.end();
+        require(pre<=start && start<=t0 && t0<t1 && t1<=end && end<=post,"Clock order");
         var hash=MessageDigest.getInstance("SHA-256");int n=0,bytes=0;
         for(int i=from;i<limit;i++){
             require(Arrays.equals(inputs[i].plain,plain[i])&&Arrays.equals(inputs[i].expected,result[i]),"Output mismatch: "+i);
             n+=plain[i].length;bytes+=result[i].length;hash.update(result[i]);
         }
         require(wall>0 && cpu>=0 && (smoke?n==92374:n==8608544),"Work validation");
-        String receipt="arm\ttrace\tpid\tjava_tid\tcount\tbytes\toutput_bytes\toutput_sha\twall_ns\tcpu_ns\tpre_ns\tstart_ns\tend_ns\tpost_ns\tself_i\tself_c\truntime\tvendor\tarch\n"+
+        String receipt="arm\ttrace\tpid\tjava_tid\tcount\tbytes\toutput_bytes\toutput_sha\twall_ns\tcpu_ns\tmono_pre_ns\tmono_start_ns\tloop_start_ns\tloop_end_ns\tmono_end_ns\tmono_post_ns\tself_i\tself_c\truntime\tvendor\tarch\n"+
             String.join("\t",arm,""+trace,""+pid,""+Thread.currentThread().threadId(),""+(limit-from),""+n,""+bytes,HexFormat.of().formatHex(hash.digest()),
-                ""+wall,""+cpu,""+outerStart,""+start,""+end,""+outerEnd,mac==null?"":""+(after[0]-before[0]),mac==null?"":""+(after[1]-before[1]),
+                ""+wall,""+cpu,""+pre,""+start,""+t0,""+t1,""+end,""+post,mac==null?"":""+(after[0]-before[0]),mac==null?"":""+(after[1]-before[1]),
                 System.getProperty("java.runtime.version"),System.getProperty("java.vendor"),System.getProperty("os.arch"));
         write(out.resolve("batch.tsv"),receipt);System.out.println("H1 VERIFIED "+arm+" classes="+(limit-from));
     }
