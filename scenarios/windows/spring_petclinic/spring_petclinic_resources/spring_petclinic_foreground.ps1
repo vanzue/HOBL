@@ -6,6 +6,8 @@ param(
     [Parameter(Mandatory)][string]$startTime,
     [int]$evidenceLoop = 0,
     [string]$WorkloadDrive = '',
+    [ValidateSet('off','wrapper','realpath')][string]$experiment = 'off',
+    [ValidateSet('A','B')][string]$arm,
     [guid]$runId
 )
 
@@ -71,7 +73,12 @@ try {
     $monitor = [PetClinicForeground]::new()
     $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
     if (!$workload.Parameters.ContainsKey('foregroundMonitor')) { throw ' ERROR - Stale PetClinic run script' }
-    & $workload -startTime $startTime -evidenceLoop $evidenceLoop -WorkloadDrive $WorkloadDrive -foregroundMonitor $monitor *>> $output
+    $pairOptions = @{}
+    if ($experiment -ne 'off') {
+        if (!$arm -or $loop -ne $evidenceLoop) { throw ' ERROR - Incomplete paired launch' }
+        $pairOptions = @{ experiment=$experiment; arm=$arm }
+    }
+    & $workload -startTime $startTime -evidenceLoop $evidenceLoop -WorkloadDrive $WorkloadDrive -foregroundMonitor $monitor @pairOptions *>> $output
     if ($LASTEXITCODE -ne 0) { throw " ERROR - PetClinic exited with code $LASTEXITCODE" }
     if (!$monitor.Completed -or ($monitor.HeldPhases -join ',') -ne 'clean,build,test') {
         throw ' ERROR - Missing foreground validation for clean, build or test'

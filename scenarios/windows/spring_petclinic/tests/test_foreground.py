@@ -9,13 +9,15 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 
 
-def scenario(value, *, cold=False, verify='0', drive='', found='D:', stage='STAGED D:', staged=True):
+def scenario(value, *, cold=False, verify='0', drive='', found='D:', stage='STAGED D:', staged=True,
+             change='off', loops='2'):
     core, app, params = (ModuleType(name) for name in ('core', 'core.app_scenario', 'core.parameters'))
     core.app_scenario = app
     app.Scenario = type('Scenario', (), {'setUp': lambda self: None})
     params.Params = Mock()
     params.Params.get.side_effect = lambda _, key: {
-        'platform': 'windows', 'loops': '2', 'foreground': value, 'verify_cases': verify, 'workload_drive': drive}[key]
+        'platform': 'windows', 'loops': loops, 'foreground': value, 'verify_cases': verify,
+        'workload_drive': drive, 'paired_change': change}[key]
     source = Path(__file__).resolve().parents[1] / 'spring_petclinic.py'
     spec = importlib.util.spec_from_file_location('spring_petclinic', source)
     module = importlib.util.module_from_spec(spec)
@@ -58,6 +60,26 @@ class ForegroundTests(unittest.TestCase):
                 scenario('0', drive='devdrive', found=bad)
         with self.assertRaises(RuntimeError):
             scenario('0', cold=True, drive='devdrive', stage='')
+
+    def test_balanced_independent_pairs(self):
+        for mode in ('wrapper', 'realpath'):
+            obj = scenario('1', drive='devdrive', verify='1', change=mode, loops='5')
+            order = 'ABABBAABBA'
+            obj._call.side_effect = [f'CASES VALID S{i}\nFOREGROUND VALID loop={i}\nPAIR VALID {mode} {i} {arm}'
+                                     for i, arm in enumerate(order, 1)]
+            obj.runTest()
+            for i, arm in enumerate(order, 1):
+                cmd = obj._call.call_args_list[i].args[0][1]
+                self.assertIn(f'-loop {i} -evidenceLoop {i} -experiment {mode} -arm {arm} ', cmd)
+                self.assertTrue(cmd.endswith('-WorkloadDrive D:'))
+            obj._call.side_effect = ['CASES VALID S1\nFOREGROUND VALID loop=1']
+            with self.assertRaisesRegex(RuntimeError, 'verified arm'):
+                obj.runTest()
+        for bad in ('wrapper+realpath', 'unknown'):
+            with self.assertRaises(ValueError):
+                scenario('1', drive='devdrive', verify='1', change=bad, loops='5')
+        with self.assertRaises(ValueError):
+            scenario('0', drive='devdrive', verify='1', change='wrapper', loops='5')
 
     def test_default_launch(self):
         obj = scenario('0')

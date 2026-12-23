@@ -6,6 +6,8 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [int]$evidenceLoop = 0,
     [string]$WorkloadDrive = '',
+    [ValidateSet('off','wrapper','realpath')][string]$experiment = 'off',
+    [ValidateSet('A','B')][string]$arm,
     [object]$foregroundMonitor
 )
 
@@ -150,11 +152,18 @@ try {
 # buffer and is lost on RPC timeout. Build/test phases below are wrapped in
 # Measure-Command which DISCARDS stdout entirely, so file redirection is the
 # only way to capture their output.
+$launcher = '.\mvnw.cmd'
+if ($experiment -ne 'off') {
+    if (!$foregroundMonitor -or !$WorkloadDrive -or !$arm -or !$evidenceLoop) { throw ' ERROR - Incomplete experiment' }
+    . "$PSScriptRoot\PetClinicPair.ps1"
+    $pair = Initialize-Pair -Mode $experiment -Arm $arm -Loop $evidenceLoop -Repository $repo -Data "$scriptDrive\hobl_data"
+    $launcher = $pair.launcher
+}
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
-.\mvnw.cmd "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
+& $launcher "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
 
@@ -170,7 +179,7 @@ $mavenBuildLog = "$scriptDrive\hobl_data\spring_petclinic_maven_build_$($logSuff
 "-- Maven build output: $mavenBuildLog" | log
 
 $buildDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
+    & $launcher -o "-Dmaven.repo.local=$repo" "-DskipTests" package *> $mavenBuildLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline build failed. See $mavenBuildLog for Maven output. Check the prepared cache at $repo" | log
@@ -192,7 +201,7 @@ $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix
 "-- Maven test output: $mavenTestLog" | log
 
 $testDuration = Measure-Command {
-    .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
+    & $launcher -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
 }
 if ($LASTEXITCODE -ne 0) {
     " ERROR - Offline test failed. See $mavenTestLog for Maven output. Check the prepared cache at $repo" | log
@@ -270,5 +279,9 @@ Write-RunPhaseMarker "phase.run_results.end"
 if ($evidenceLoop) {
     & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicCases.java" "$scriptDrive\hobl_data" "S$evidenceLoop" $mavenTestLog $buildTime $testTime
     if ($LASTEXITCODE) { throw ' ERROR - Failed to verify PetClinic workload' }
+    if ($experiment -ne 'off') {
+        Save-Pair -Run $pair -BuildLog $mavenBuildLog -TestLog $mavenTestLog -Destination "$scriptDrive\hobl_data\cases-S$evidenceLoop"
+        Write-Host "PAIR VALID $experiment $evidenceLoop $arm"
+    }
 }
 Exit 0
