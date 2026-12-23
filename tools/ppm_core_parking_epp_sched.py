@@ -23,7 +23,10 @@ class Tool(Scenario):
     Params.setDefault(module, 'epp', '0', desc="Energy Performance Preference for Class 0 and Class 1 (0-100; 0=max performance).")
     Params.setDefault(module, 'sched_policy', '2', desc="Heterogeneous thread scheduling policy for normal and short threads (0-5; 2=prefer performant).")
 
+    Params.setDefault(module, 'min100', '0', desc='Set AC minimum processor state to 100% for all three classes.')
+
     # Get parameters
+    min100 = Params.get(module, 'min100')
     cp_min_cores = Params.get(module, 'cp_min_cores')
     epp = Params.get(module, 'epp')
     sched_policy = Params.get(module, 'sched_policy')
@@ -49,6 +52,7 @@ class Tool(Scenario):
             logging.info("%s: skipping on non-Windows platform (%s)", self.module, self.platform)
             return
 
+        self._min100 = self._parse_int_param('min100', self.min100, 0, 1)
         self._cp_min_cores = self._parse_int_param('cp_min_cores', self.cp_min_cores, 0, 100)
         self._epp = self._parse_int_param('epp', self.epp, 0, 100)
         self._sched_policy = self._parse_int_param('sched_policy', self.sched_policy, 0, 5)
@@ -68,6 +72,9 @@ class Tool(Scenario):
             f'-Action Apply -CpMinCores {self._cp_min_cores} '
             f'-Epp {self._epp} -SchedPolicy {self._sched_policy}'
         )
+        if self._min100:
+            args += ' -Min100'
+            logging.info('%s: AC minimum processor state = 100%% (classes 0, 1, 2)', self.module)
         result = self._call(["powershell.exe", args])
         if not isinstance(result, str) or 'PPM APPLY VERIFIED: scheme and overlay' not in result.splitlines():
             self.error_fail('Missing PPM apply verification')

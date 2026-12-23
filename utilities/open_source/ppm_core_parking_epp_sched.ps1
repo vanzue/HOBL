@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('Apply', 'Finish', 'Restore')][string]$Action,
     [ValidateRange(0, 100)][int]$CpMinCores = 100,
     [ValidateRange(0, 100)][int]$Epp = 0,
-    [ValidateRange(0, 5)][int]$SchedPolicy = 2
+    [ValidateRange(0, 5)][int]$SchedPolicy = 2,
+    [switch]$Min100
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,21 @@ $targets = @(
     @{ Name = 'SCHEDPOLICY';      Guid = '93b8b6dc-0698-4d1c-9ee4-0644e900c85d'; Value = $SchedPolicy },
     @{ Name = 'SHORTSCHEDPOLICY'; Guid = 'bae08b81-2d5e-4688-ad6a-13243356654b'; Value = $SchedPolicy }
 )
+
+# Finish and crash cleanup use the saved mode, not a potentially different caller default.
+if ($Action -ne 'Apply') {
+    $saved = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
+    $Min100 = $saved.version -eq 2
+}
+$version = 1
+if ($Min100) {
+    $version = 2
+    $targets += @(
+        @{ Name = 'PROCTHROTTLEMIN';  Guid = '893dee8e-2bef-41e0-89c6-b55d0929964c'; Value = 100 },
+        @{ Name = 'PROCTHROTTLEMIN1'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964d'; Value = 100 },
+        @{ Name = 'PROCTHROTTLEMIN2'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964e'; Value = 100 }
+    )
+}
 
 if (-not ('HoblCpuSetProbe' -as [type])) {
     Add-Type -TypeDefinition @"
@@ -123,6 +139,12 @@ function Read-Layer([string]$Layer, [string]$File, [switch]$Overlay) {
     $values = @{}
     foreach ($t in $targets) {
         $id = $t.Guid; $block = $blocks[$id]
+        # The N1X Best Performance overlay has no Class 2 minimum. Leave it absent:
+        # the scheme supplies that value. Never interpret a missing override as zero.
+        if ($Overlay -and $t.Name -eq 'PROCTHROTTLEMIN2' -and !$blocks.ContainsKey($id)) {
+            $values[$id] = $null
+            continue
+        }
         if (!$block -or (!$Overlay -and $block -notmatch "GUID Alias:\s*$($t.Name)\b") -or
             $block -notmatch 'Current AC Power Setting Index:\s*0x([a-f0-9]+)') {
             throw "Missing AC setting $($t.Name) in $File"
@@ -153,7 +175,8 @@ function Assert-State($Actual, $Expected, [switch]$Original) {
     foreach ($row in $Expected) {
         $v = @($Actual | Where-Object id -eq $row.id)
         foreach ($side in 'scheme','overlay') {
-            $wanted = if ($Original) { $row.$side } else { $row.target }
+            $wanted = $row.target
+            if ($Original -or $null -eq $row.$side) { $wanted = $row.$side }
             if ($v.Count -ne 1 -or $v[0].$side -ne $wanted) { throw "Unexpected $side $($row.name), expected $wanted" }
         }
     }
@@ -162,13 +185,15 @@ function Assert-State($Actual, $Expected, [switch]$Original) {
 function Restore-Policy([switch]$CheckEnd) {
     $saved = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
     $scheme = ([guid]$saved.schemeGuid).ToString()
-    if ($saved.version -ne 1 -or $saved.overlayGuid -ne $bestPerfOverlay -or $saved.settings.Count -ne $targets.Count) {
+    if ($saved.version -ne $version -or $saved.overlayGuid -ne $bestPerfOverlay -or $saved.settings.Count -ne $targets.Count) {
         throw 'Invalid recovery record'
     }
     foreach ($t in $targets) {
         $rows = @($saved.settings | Where-Object id -eq $t.Guid)
         if ($rows.Count -ne 1 -or $rows[0].name -ne $t.Name -or $null -eq $rows[0].scheme -or
-            $null -eq $rows[0].overlay -or $null -eq $rows[0].target) { throw 'Incomplete recovery record' }
+            'overlay' -notin $rows[0].PSObject.Properties.Name -or
+            ($null -eq $rows[0].overlay -and $t.Name -ne 'PROCTHROTTLEMIN2') -or
+            $null -eq $rows[0].target) { throw 'Incomplete recovery record' }
     }
     $endError = $null
     if ($CheckEnd) {
@@ -178,6 +203,7 @@ function Restore-Policy([switch]$CheckEnd) {
     $errors = @()
     foreach ($row in $saved.settings) {
         foreach ($side in 'scheme','overlay') {
+            if ($null -eq $row.$side) { continue }
             $layer = if ($side -eq 'scheme') { $scheme } else { $bestPerfOverlay }
             try { PowerCfg /setacvalueindex $layer $subProc $row.id ([int]$row.$side) | Out-Null }
             catch { $errors += $_.Exception.Message }
@@ -202,13 +228,17 @@ Assert-Active $scheme
 $original = @(Snapshot $scheme 'before')
 $original | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$dataDir\ppm_original.json" -Encoding utf8
 $tmp = "$stateFile.$PID.tmp"
-@{ version=1; schemeGuid=$scheme; overlayGuid=$bestPerfOverlay; settings=$original } |
+@{ version=$version; schemeGuid=$scheme; overlayGuid=$bestPerfOverlay; settings=$original } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding utf8
 [IO.File]::Move($tmp, $stateFile)
 try {
-    foreach ($t in $targets) {
-        PowerCfg /setacvalueindex $scheme $subProc $t.Guid $t.Value | Out-Null
-        PowerCfg /setacvalueindex $bestPerfOverlay $subProc $t.Guid $t.Value | Out-Null
+    foreach ($row in $original) {
+        PowerCfg /setacvalueindex $scheme $subProc $row.id $row.target | Out-Null
+        if ($null -ne $row.overlay) {
+            PowerCfg /setacvalueindex $bestPerfOverlay $subProc $row.id $row.target | Out-Null
+        } else {
+            Write-Host "PPM $($row.name): no overlay entry; scheme target $($row.target)"
+        }
     }
     PowerCfg /setactive $scheme | Out-Null
     Start-Sleep -Seconds 2

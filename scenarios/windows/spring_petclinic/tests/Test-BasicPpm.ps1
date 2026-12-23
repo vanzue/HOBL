@@ -45,7 +45,9 @@ function Mock-Cfg {
             "Power Scheme GUID: $id"
             '  Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00'
             foreach ($name in $fixture.ids.Keys) {
-                $key=$fixture.ids[$name];"  Power Setting GUID: $key"
+                $key=$fixture.ids[$name]
+                if (!$layer.ContainsKey($key)) {continue}
+                "  Power Setting GUID: $key"
                 if($id -eq $baseId){"    GUID Alias: $name"}
                 '    Current AC Power Setting Index: 0x{0:x8}' -f $layer[$key]
             }
@@ -64,6 +66,7 @@ function Mock-Cfg {
 function Check-Restored {
     Assert-Ok (!(Test-Path -LiteralPath $pending)) 'Stale pending record'
     foreach($layer in $baseId,$modeId) {foreach($key in $fixture.ids.Values) {
+        Assert-Ok ($fixture.layers[$layer].ContainsKey($key) -eq $fixture.initial[$layer].ContainsKey($key)) "Presence changed: $key"
         Assert-Ok ($fixture.layers[$layer][$key] -eq $fixture.initial[$layer][$key]) "Bad restore $key"
     }}
 }
@@ -94,6 +97,33 @@ try {
     Assert-Ok (Test-Path -LiteralPath $pending) 'Lost recovery record'
     & $tool Restore; Check-Restored
     'PASS: Basic PPM preflight, exact six targets, separate restore, rollback, drift, recovery'
+
+    foreach ($i in 0..2) {
+        $name = @('PROCTHROTTLEMIN','PROCTHROTTLEMIN1','PROCTHROTTLEMIN2')[$i]
+        $key = '893dee8e-2bef-41e0-89c6-b55d0929964' + 'cde'[$i]
+        $fixture.ids[$name]=$key
+        $fixture.layers[$baseId][$key]=@(46,42,5)[$i]
+        if ($i -lt 2) { $fixture.layers[$modeId][$key]=50 }
+    }
+    foreach ($layer in $baseId,$modeId) { $fixture.initial[$layer]=$fixture.layers[$layer].Clone() }
+    $fixture.calls=0; $fixture.ignore=0; $fixture.fail=0
+    & $tool Apply -Min100
+    Assert-Ok ($fixture.calls -eq 17) 'Expected 9 scheme and 8 overlay writes'
+    $state = Get-Content -Raw -LiteralPath $pending | ConvertFrom-Json
+    Assert-Ok ($state.version -eq 2 -and $state.settings.Count -eq 9 -and $null -eq $state.settings[-1].overlay) 'Missing sparse state'
+    foreach ($layer in $baseId,$modeId) {
+        foreach ($key in $fixture.layers[$layer].Keys) {
+            if ($key -like '893dee8e-*') { Assert-Ok ($fixture.layers[$layer][$key] -eq 100) "Min state not applied $key" }
+        }
+    }
+    & $tool Finish; Check-Restored
+    Assert-Ok ($fixture.calls -eq 34) 'Unexpected override written during restore'
+    $fixture.fail=$fixture.calls+17; Reject { & $tool Apply -Min100 } 'rolled back: powercfg'; Check-Restored
+    & $tool Apply -Min100; & $tool Restore; Check-Restored
+    $last=$fixture.ids.PROCTHROTTLEMIN2
+    $fixture.layers[$modeId][$last]=0; $fixture.initial[$modeId][$last]=0
+    & $tool Apply -Min100; & $tool Finish; Check-Restored
+    'PASS: Min100 nine targets, absent vs zero overlay, interrupted last write and journal-only cleanup'
 } finally {
     Remove-Item -LiteralPath $box -Recurse -Force
 }
