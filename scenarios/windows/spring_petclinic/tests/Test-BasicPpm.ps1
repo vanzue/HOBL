@@ -124,6 +124,47 @@ try {
     $fixture.layers[$modeId][$last]=0; $fixture.initial[$modeId][$last]=0
     & $tool Apply -Min100; & $tool Finish; Check-Restored
     'PASS: Min100 nine targets, absent vs zero overlay, interrupted last write and journal-only cleanup'
+
+    Reject { & $tool Apply -Arm4a } 'requires the complete Min100 baseline'
+    if ($SnapshotDirectory) {
+        # Build the oracle from the preceding plan's actual powercfg dumps, not the tool's GUIDs.
+        $desired = @{CPMINCORES=100;CPMINCORES1=100;SCHEDPOLICY=2;SHORTSCHEDPOLICY=2;
+            PROCTHROTTLEMIN=100;PROCTHROTTLEMIN1=100;PROCTHROTTLEMIN2=100;
+            PERFEPP=0;PERFEPP1=0;PERFEPP2=0;LATENCYHINTEPP=0;LATENCYHINTEPP1=0;LATENCYHINTEPP2=0;
+            LATENCYHINTPERF=100;LATENCYHINTPERF1=100;LATENCYHINTPERF2=100;
+            PERFBOOSTPOL=100;PERFBOOSTMODE=2;HETEROCONTAINMENTPOLICY=0;HETEROCLASS1INITIALPERF=100;PERFAUTONOMOUS=1}
+        $fixture.ids=[ordered]@{}
+        foreach ($layer in $baseId,$modeId) {
+            $fixture.layers[$layer]=@{}
+            $file=if($layer -eq $baseId){'ppm_before.txt'}else{'ppm_overlay_before.txt'}
+            $dump=Get-Content -Raw -LiteralPath (Join-Path $SnapshotDirectory $file)
+            foreach ($block in (($dump -split 'Power Setting GUID:') | Select-Object -Skip 1)) {
+                if ($block -notmatch '^\s*([a-f0-9-]{36})') {throw 'Malformed snapshot'}
+                $key=$Matches[1]
+                if ($layer -eq $baseId -and $block -match 'GUID Alias:\s*(\w+)' -and $desired.ContainsKey($Matches[1])) {
+                    $fixture.ids[$Matches[1]]=$key
+                }
+                if ($key -in $fixture.ids.Values -and $block -match 'Current AC Power Setting Index:\s*0x([a-f0-9]+)') {
+                    $fixture.layers[$layer][$key]=[Convert]::ToInt32($Matches[1],16)
+                }
+            }
+            $fixture.initial[$layer]=$fixture.layers[$layer].Clone()
+        }
+        Assert-Ok ($fixture.layers[$baseId].Count -eq 21 -and $fixture.layers[$modeId].Count -eq 14) 'Unexpected snapshot'
+        $fixture.calls=0; $fixture.ignore=0; $fixture.fail=0
+        & $tool Apply -Min100 -Arm4a
+        Assert-Ok ($fixture.calls -eq 35) 'Expected 21 scheme and 14 overlay writes'
+        foreach ($layer in $baseId,$modeId) { foreach ($name in $desired.Keys) {
+            $key=$fixture.ids[$name]
+            if ($fixture.initial[$layer].ContainsKey($key)) {
+                Assert-Ok ($fixture.layers[$layer][$key] -eq $desired[$name]) "Wrong target $name"
+            } else { Assert-Ok (!$fixture.layers[$layer].ContainsKey($key)) "Created absent override $name" }
+        }}
+        & $tool Finish; Check-Restored
+        $fixture.fail=$fixture.calls+34; Reject { & $tool Apply -Min100 -Arm4a } 'rolled back: powercfg'; Check-Restored
+        & $tool Apply -Min100 -Arm4a; & $tool Restore; Check-Restored
+        'PASS: Arm 4a snapshot replay, 21 scheme settings, 14 overrides, 7 absent, rollback and recovery'
+    }
 } finally {
     Remove-Item -LiteralPath $box -Recurse -Force
 }

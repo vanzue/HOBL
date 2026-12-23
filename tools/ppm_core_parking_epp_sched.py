@@ -25,7 +25,10 @@ class Tool(Scenario):
 
     Params.setDefault(module, 'min100', '0', desc='Set AC minimum processor state to 100% for all three classes.')
 
+    Params.setDefault(module, 'arm4a', '0', desc='Add the remaining Arm 4a AC policy settings to min100=1.')
+
     # Get parameters
+    arm4a = Params.get(module, 'arm4a')
     min100 = Params.get(module, 'min100')
     cp_min_cores = Params.get(module, 'cp_min_cores')
     epp = Params.get(module, 'epp')
@@ -56,6 +59,9 @@ class Tool(Scenario):
         self._cp_min_cores = self._parse_int_param('cp_min_cores', self.cp_min_cores, 0, 100)
         self._epp = self._parse_int_param('epp', self.epp, 0, 100)
         self._sched_policy = self._parse_int_param('sched_policy', self.sched_policy, 0, 5)
+        self._arm4a = self._parse_int_param('arm4a', self.arm4a, 0, 1)
+        if self._arm4a and (self._min100, self._cp_min_cores, self._epp, self._sched_policy) != (1, 100, 0, 2):
+            self.error_fail('arm4a=1 requires min100=1, cp_min_cores=100, epp=0 and sched_policy=2')
 
         self._upload(f"utilities\\open_source\\{self.module}.ps1", self.dut_exec_path, check_modified=False)
         self._script_path = f"{self.dut_exec_path}\\{self.module}.ps1"
@@ -75,6 +81,9 @@ class Tool(Scenario):
         if self._min100:
             args += ' -Min100'
             logging.info('%s: AC minimum processor state = 100%% (classes 0, 1, 2)', self.module)
+        if self._arm4a:
+            args += ' -Arm4a'
+            logging.info('%s: applying Arm 4a AC policy (21 settings)', self.module)
         result = self._call(["powershell.exe", args])
         if not isinstance(result, str) or 'PPM APPLY VERIFIED: scheme and overlay' not in result.splitlines():
             self.error_fail('Missing PPM apply verification')

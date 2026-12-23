@@ -6,7 +6,8 @@ param(
     [ValidateRange(0, 100)][int]$CpMinCores = 100,
     [ValidateRange(0, 100)][int]$Epp = 0,
     [ValidateRange(0, 5)][int]$SchedPolicy = 2,
-    [switch]$Min100
+    [switch]$Min100,
+    [switch]$Arm4a
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,7 +34,8 @@ $targets = @(
 # Finish and crash cleanup use the saved mode, not a potentially different caller default.
 if ($Action -ne 'Apply') {
     $saved = Get-Content -Raw -LiteralPath $stateFile | ConvertFrom-Json
-    $Min100 = $saved.version -eq 2
+    $Min100 = $saved.version -in 2,3
+    $Arm4a = $saved.version -eq 3
 }
 $version = 1
 if ($Min100) {
@@ -42,6 +44,30 @@ if ($Min100) {
         @{ Name = 'PROCTHROTTLEMIN';  Guid = '893dee8e-2bef-41e0-89c6-b55d0929964c'; Value = 100 },
         @{ Name = 'PROCTHROTTLEMIN1'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964d'; Value = 100 },
         @{ Name = 'PROCTHROTTLEMIN2'; Guid = '893dee8e-2bef-41e0-89c6-b55d0929964e'; Value = 100 }
+    )
+}
+
+# A missing overlay setting inherits the scheme value. Never materialize it.
+$inherited = @('PROCTHROTTLEMIN2')
+if ($Arm4a) {
+    if (!$Min100 -or $CpMinCores -ne 100 -or $Epp -ne 0 -or $SchedPolicy -ne 2) {
+        throw 'Arm 4a requires the complete Min100 baseline'
+    }
+    $version = 3
+    $inherited += @('PERFEPP2','LATENCYHINTEPP2','PERFBOOSTPOL','PERFBOOSTMODE','HETEROCLASS1INITIALPERF','LATENCYHINTPERF2')
+    $targets += @(
+        @{ Name='PERFEPP2';                Guid='36687f9e-e3a5-4dbf-b1dc-15eb381c6865'; Value=0   },
+        @{ Name='LATENCYHINTEPP';          Guid='4b70f900-cdd9-4e66-aa26-ae8417f98173'; Value=0   },
+        @{ Name='LATENCYHINTEPP1';         Guid='4b70f900-cdd9-4e66-aa26-ae8417f98174'; Value=0   },
+        @{ Name='LATENCYHINTEPP2';         Guid='4b70f900-cdd9-4e66-aa26-ae8417f98175'; Value=0   },
+        @{ Name='PERFBOOSTPOL';            Guid='45bcc044-d885-43e2-8605-ee0ec6e96b59'; Value=100 },
+        @{ Name='PERFBOOSTMODE';           Guid='be337238-0d82-4146-a960-4f3749d470c7'; Value=2   },
+        @{ Name='HETEROCONTAINMENTPOLICY'; Guid='60fbe21b-efd9-49f2-b066-8674d8e9f423'; Value=0   },
+        @{ Name='HETEROCLASS1INITIALPERF'; Guid='1facfc65-a930-4bc5-9f38-504ec097bbc0'; Value=100 },
+        @{ Name='LATENCYHINTPERF';         Guid='619b7505-003b-4e82-b7a6-4dd29c300971'; Value=100 },
+        @{ Name='LATENCYHINTPERF1';        Guid='619b7505-003b-4e82-b7a6-4dd29c300972'; Value=100 },
+        @{ Name='LATENCYHINTPERF2';        Guid='619b7505-003b-4e82-b7a6-4dd29c300973'; Value=100 },
+        @{ Name='PERFAUTONOMOUS';          Guid='8baa4a8a-14c6-4451-8e8b-14bdbd197537'; Value=1   }
     )
 }
 
@@ -139,9 +165,8 @@ function Read-Layer([string]$Layer, [string]$File, [switch]$Overlay) {
     $values = @{}
     foreach ($t in $targets) {
         $id = $t.Guid; $block = $blocks[$id]
-        # The N1X Best Performance overlay has no Class 2 minimum. Leave it absent:
-        # the scheme supplies that value. Never interpret a missing override as zero.
-        if ($Overlay -and $t.Name -eq 'PROCTHROTTLEMIN2' -and !$blocks.ContainsKey($id)) {
+        # Never interpret an absent override as zero. Fail closed on other missing settings.
+        if ($Overlay -and $t.Name -in $inherited -and !$blocks.ContainsKey($id)) {
             $values[$id] = $null
             continue
         }
@@ -192,7 +217,7 @@ function Restore-Policy([switch]$CheckEnd) {
         $rows = @($saved.settings | Where-Object id -eq $t.Guid)
         if ($rows.Count -ne 1 -or $rows[0].name -ne $t.Name -or $null -eq $rows[0].scheme -or
             'overlay' -notin $rows[0].PSObject.Properties.Name -or
-            ($null -eq $rows[0].overlay -and $t.Name -ne 'PROCTHROTTLEMIN2') -or
+            ($null -eq $rows[0].overlay -and $t.Name -notin $inherited) -or
             $null -eq $rows[0].target) { throw 'Incomplete recovery record' }
     }
     $endError = $null
