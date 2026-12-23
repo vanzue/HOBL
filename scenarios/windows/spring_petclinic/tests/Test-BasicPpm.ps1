@@ -1,0 +1,99 @@
+# Copyright (c) Microsoft. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+# Test the real policy transaction on a disposable fixture. No actual power changes.
+param([string]$SnapshotDirectory)
+$ErrorActionPreference = 'Stop'
+$src = Join-Path $PSScriptRoot '..\..\..\..\utilities\open_source\ppm_core_parking_epp_sched.ps1'
+$box = Join-Path ([IO.Path]::GetTempPath()) ('basic-ppm-' + [guid]::NewGuid())
+$bin = New-Item -ItemType Directory -Path "$box\hobl_bin" -Force
+$tool = "$bin\ppm_core_parking_epp_sched.ps1"
+$pending = "$bin\ppm_basic.pending.json"
+$baseId = '381b4222-f694-41f0-9685-ff5bb260df2e'
+$modeId = 'ded574b5-45a0-4f42-8737-46345c09c238'
+$fixture = @{
+    mode=$modeId; calls=0; fail=0; ignore=0; missing=$false; layers=@{}; initial=@{}
+    ids=[ordered]@{CPMINCORES='0cc5b647-c1df-4637-891a-dec35c318583';CPMINCORES1='0cc5b647-c1df-4637-891a-dec35c318584';PERFEPP='36687f9e-e3a5-4dbf-b1dc-15eb381c6863';PERFEPP1='36687f9e-e3a5-4dbf-b1dc-15eb381c6864';SCHEDPOLICY='93b8b6dc-0698-4d1c-9ee4-0644e900c85d';SHORTSCHEDPOLICY='bae08b81-2d5e-4688-ad6a-13243356654b'}
+}
+foreach ($id in $baseId,$modeId) {
+    $layer=@{}; $fixture.layers[$id]=$layer
+    $j=0
+    foreach ($key in $fixture.ids.Values) {
+        $layer[$key]=if ($id -eq $baseId) { @(15,0,30,45,2,2)[$j] } else { @(25,25,2,2,2,2)[$j] };$j++
+    }
+    $fixture.initial[$id]=$layer.Clone()
+}
+function Assert-Ok($condition, $msg) { if (!$condition) {throw $msg} }
+function Reject([scriptblock]$block, $match) {
+    try { & $block } catch { if ($_.Exception.Message -notmatch $match) {throw}; return }
+    throw "Expected rejection: $match"
+}
+function Mock-Read([string]$LiteralPath,[string]$Name,[string]$ErrorAction) {
+    if ($Name -eq 'ActiveOverlayAcPowerScheme') {return $fixture.mode}
+    if ($fixture.missing) {throw 'Missing override'}
+    $key=$LiteralPath.Split('\')[-3];return $fixture.layers[$modeId][$key]
+}
+function Mock-Cfg {
+    $global:LASTEXITCODE=0
+    $id=[string]$args[1];$layer=$fixture.layers[$id]
+    switch ($args[0]) {
+        '/getactivescheme' { "Power Scheme GUID: $baseId" }
+        '/qh' {
+            if ($SnapshotDirectory -and $fixture.calls -eq 0) {
+                $file=if($id -eq $baseId){'ppm_before.txt'}else{'ppm_overlay_before.txt'}
+                Get-Content -LiteralPath (Join-Path $SnapshotDirectory $file); return
+            }
+            "Power Scheme GUID: $id"
+            '  Subgroup GUID: 54533251-82be-4824-96c1-47b60b740d00'
+            foreach ($name in $fixture.ids.Keys) {
+                $key=$fixture.ids[$name];"  Power Setting GUID: $key"
+                if($id -eq $baseId){"    GUID Alias: $name"}
+                '    Current AC Power Setting Index: 0x{0:x8}' -f $layer[$key]
+            }
+        }
+        '/setacvalueindex' {
+            $key=[string]$args[3]
+            Assert-Ok ((Test-Path -LiteralPath $pending) -and $layer.ContainsKey($key)) 'Unexpected or unjournaled write'
+            $fixture.calls++
+            if($fixture.calls -eq $fixture.fail){$global:LASTEXITCODE=1; return}
+            if($fixture.calls -ne $fixture.ignore){$layer[$key]=[int]$args[4]}
+        }
+        '/setactive' { Assert-Ok ($id -eq $baseId) 'Unexpected scheme change' }
+        default { throw "Unexpected call: $args" }
+    }
+}
+function Check-Restored {
+    Assert-Ok (!(Test-Path -LiteralPath $pending)) 'Stale pending record'
+    foreach($layer in $baseId,$modeId) {foreach($key in $fixture.ids.Values) {
+        Assert-Ok ($fixture.layers[$layer][$key] -eq $fixture.initial[$layer][$key]) "Bad restore $key"
+    }}
+}
+try {
+    $source=[IO.File]::ReadAllText($src).Replace('& powercfg.exe','& Mock-Cfg').Replace('Get-ItemPropertyValue','Mock-Read')
+    $source=$source.Replace('Split-Path -Qualifier $PSScriptRoot','Split-Path -Parent $PSScriptRoot') -replace 'Start-Sleep -Seconds \d+',''
+    Assert-Ok ($source -notmatch 'powercfg\.exe|Get-ItemPropertyValue|Split-Path -Qualifier') 'Unsafe fixture'
+    [IO.File]::WriteAllText($tool,$source)
+    $fixture.missing=$true; Reject { & $tool Apply } 'Missing override'; $fixture.missing=$false
+    $fixture.mode=[guid]::Empty.ToString(); Reject { & $tool Apply } 'Best Performance';$fixture.mode=$modeId
+    Assert-Ok ($fixture.calls -eq 0) 'Preflight changed policy'
+    & $tool Apply
+    Assert-Ok ($fixture.calls -eq 12) 'Wrong target count'
+    foreach ($layer in $baseId,$modeId) {
+        $j=0; foreach ($key in $fixture.ids.Values) {
+            Assert-Ok ($fixture.layers[$layer][$key] -eq @(100,100,0,0,2,2)[$j]) "Bad target $key"; $j++
+        }
+    }
+    Reject { & $tool Apply } 'Pending PPM'
+    & $tool Finish; & $tool Restore; Check-Restored
+    Assert-Ok ($fixture.calls -eq 24) 'Unexpected repeat write'
+    $fixture.fail=$fixture.calls+4; Reject { & $tool Apply } 'rolled back: powercfg'; Check-Restored
+    $fixture.ignore=$fixture.calls+2; Reject { & $tool Apply } 'rolled back: Unexpected overlay'; Check-Restored
+    & $tool Apply; $fixture.layers[$modeId][$fixture.ids.PERFEPP]=8
+    Reject { & $tool Finish } 'end check failed'; Check-Restored
+    & $tool Apply; $fixture.ignore=$fixture.calls+1
+    Reject { & $tool Restore } 'Unexpected scheme'
+    Assert-Ok (Test-Path -LiteralPath $pending) 'Lost recovery record'
+    & $tool Restore; Check-Restored
+    'PASS: Basic PPM preflight, exact six targets, separate restore, rollback, drift, recovery'
+} finally {
+    Remove-Item -LiteralPath $box -Recurse -Force
+}

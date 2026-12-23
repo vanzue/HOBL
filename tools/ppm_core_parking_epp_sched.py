@@ -68,15 +68,21 @@ class Tool(Scenario):
             f'-Action Apply -CpMinCores {self._cp_min_cores} '
             f'-Epp {self._epp} -SchedPolicy {self._sched_policy}'
         )
-        self._call(["powershell.exe", args])
+        result = self._call(["powershell.exe", args])
+        if not isinstance(result, str) or 'PPM APPLY VERIFIED: scheme and overlay' not in result.splitlines():
+            self.error_fail('Missing PPM apply verification')
         self._applied = True
 
     def _restore(self, fail_on_exception=True):
         if not self._is_windows or not self._applied:
             return
         logging.info("%s: restoring original AC PPM settings", self.module)
-        args = f'-NoProfile -ExecutionPolicy Bypass -File "{self._script_path}" -Action Restore'
-        self._call(["powershell.exe", args], fail_on_exception=fail_on_exception)
+        action = 'Finish' if fail_on_exception else 'Restore'
+        args = f'-NoProfile -ExecutionPolicy Bypass -File "{self._script_path}" -Action {action}'
+        result = self._call(["powershell.exe", args], fail_on_exception=fail_on_exception)
+        if fail_on_exception and (not isinstance(result, str) or
+                                  'PPM RESTORE VERIFIED: scheme and overlay' not in result.splitlines()):
+            self.error_fail('Missing PPM restore verification')
         self._applied = False
 
     def testEndCallback(self):
@@ -93,7 +99,7 @@ class Tool(Scenario):
 
         # Crash-recovery path: HOBL may invoke cleanup() on a fresh Tool instance
         # without calling initCallback()/testBeginCallback(). Restore from any
-        # persisted saved_state.json left on the DUT (no-op if already restored).
+        # persisted ppm_basic.pending.json left on the DUT (no-op if already restored).
         is_windows = self._is_windows or str(getattr(self, 'platform', '')).lower() == 'windows'
         dut_exec_path = getattr(self, 'dut_exec_path', '')
         script_path = self._script_path or (f"{dut_exec_path}\\{self.module}.ps1" if dut_exec_path else '')
