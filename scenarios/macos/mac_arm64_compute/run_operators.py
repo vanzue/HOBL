@@ -49,7 +49,8 @@ def record(recorder, exe, folder, suite, block):
 
 
 def main(root):
-    pilot_mode = sys.argv[2:] == ['--pilot']
+    burst = sys.argv[2:] == ['--burst']
+    pilot_mode = burst or sys.argv[2:] == ['--pilot']
     require(pilot_mode or len(sys.argv) == 2, 'Unexpected mode')
     if pilot_mode:
         import pilot
@@ -82,11 +83,13 @@ def main(root):
         (out / "machine.json").write_text(json.dumps(machine, indent=2))
         runtime = 0.0
         for block in (pilot.BLOCKS if pilot_mode else BLOCKS):
-            for suite in (('pilot',) if pilot_mode else SUITES):
+            for suite in (('burst' if burst else 'pilot',) if pilot_mode else SUITES):
                 folder = out / f"{suite}-{block:02d}"
                 print(f"Recording {folder.name}", flush=True)
                 record(recorder, exe, folder, suite, block)
-                if pilot_mode:
+                if burst:
+                    runtime += pilot.verify_bursts(folder, block)
+                elif pilot_mode:
                     runtime += pilot.verify_block(folder, block, mac=True)
                 else:
                     runtime += verify_block(folder, suite, block, cases[suite], mac=True)

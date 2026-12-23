@@ -43,6 +43,33 @@ class PilotTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     pilot.verify_block(Path('.'), block, True)
 
+    def test_mac_burst_order_and_boundaries(self):
+        for block in (1, 2):
+            records = []
+            for rep in range(5):
+                base = 100*rep+1
+                pairs = [(name, phase, value) for name in ('add1', 'add8') for phase, value in pilot.PHASES]
+                if (rep + block - 1) % 2:
+                    pairs.reverse()
+                for i, (name, phase, value) in enumerate(pairs):
+                    pin = pilot.PIN['kernels'][name]
+                    n = value * (pilot.BASE[name] if rep == 4 else {'add1':65539, 'add8':393219}[name])
+                    records.append(dict(block=block, position=8*rep+i, id=name, kernel=name, lanes=name[-1],
+                                        suite='burst', phase=phase, iterations=n, operations=n*64,
+                                        model_instructions=n*66+21 if n else 0, pid=1, kernel_tid=2,
+                                        code_sha256=pin['sha256'], code_bytes=pin['bytes'], input_sha256=pin['input'],
+                                        pc='1000', buffer='4000', ns_num=1, ns_den=1, ac_before='1', ac_after='1',
+                                        pre_tick=base, start_tick=base+1, end_tick=base+45, post_tick=base+46,
+                                        pre_utc_ns=1, start_utc_ns=2, end_utc_ns=3, post_utc_ns=4,
+                                        lead_iterations=6291456, body_start=base+2+5*i, body_end=base+6+5*i,
+                                        self_cycles=1000, self_instructions=1000, body_instructions=100, body_cycles=100))
+            with patch.object(pilot, 'rows', return_value=records):
+                self.assertAlmostEqual(pilot.verify_bursts(Path('.'), block), 120e-9, places=13)
+                for k, v in [('body_start', 0), ('body_end', 200), ('pid', 3), ('model_instructions', 42),
+                             ('start_tick', 3), ('self_cycles', 0), ('body_cycles', 0), ('ac_after', '0')]:
+                    with patch.dict(records[1], {k:v}), self.assertRaises(ValueError):
+                        pilot.verify_bursts(Path('.'), block)
+
     def test_arm_specific_upload_and_gates(self):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         settings = dict(operators='2', iterations='1', attempts='1', arm4a='1', recover_22440='0', mode='best performance')
@@ -66,6 +93,13 @@ class PilotTests(unittest.TestCase):
                 uploaded = [Path(c.args[0]) for c in s._upload.call_args_list]
                 self.assertTrue(all(p.is_file() for p in uploaded))
                 self.assertTrue({'pilot.json', 'pilot.c', 'pilot.S', 'pilot.asm'} <= {p.name for p in uploaded})
+                with patch.dict(settings, operators='3'):
+                    if not mac:
+                        with self.assertRaises(ValueError):
+                            s.setUp()
+                    else:
+                        s.setUp()
+                        self.assertTrue(s.operator_command[1].endswith(' --burst'))
                 s.tools += ' power_light'
                 with self.assertRaises(ValueError):
                     s.setUp()

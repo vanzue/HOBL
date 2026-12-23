@@ -160,10 +160,70 @@ static void sample(FILE *out,void *memory,const Case *c,int block,int pos,unsign
     } else fputs(",,,,\n",out);
     check(!fflush(out)&&!ferror(out),"Cannot persist window");
 }
+// Mac ADD qualification. Keep both functions and all three sizes in one
+// continuous burst. Nothing between samples allocates, sleeps or logs.
+#if defined(__APPLE__) || defined(TEST_ADD_BURST)
+typedef struct {
+    const Case *op;
+    uint64_t state[8],want[8],n,begin,end,before[2],after[2];
+    unsigned scale;
+    char code[65],input[65];
+} Mark;
+static void burst(FILE *out,void *memory,int block,int rep) {
+    const unsigned scales[]={0,1,2,4};
+    int reverse=(rep+block-1)%2,full=(rep==4);
+    Mark points[8]={0};
+    for(int i=0;i<8;i++) {
+        Mark *m=points+i;
+        int pos=reverse?7-i:i;
+        const Case *c=&cases[pos/4];
+        uintptr_t pc=(uintptr_t)c->fn,len=(uintptr_t)c->end-pc;
+        check(!(pc&63) && len==348,"ADD assembly alignment/length");
+        m->op=c;m->scale=scales[pos%4];
+        m->n=m->scale*(full?c->base:(c->lanes==1?65539u:393219u));
+        setup(c,memory,m->n,m->state,m->want);
+        digest(m->code,(const void*)pc,(unsigned)len);digest(m->input,memory,4096);
+    }
+    int pre_ac=ac();check(pre_ac,"AC required");
+    uint64_t pre_utc=utc(),pre=tick(),first[2],last[2],hot[8]={0};
+    park();
+    uint64_t start_utc=utc(),start=tick();counts(first);
+    add1(LEAD,hot,NULL);add8(786435,hot,NULL);
+    for(int i=0;i<8;i++) {
+        Mark *m=points+i;
+        m->begin=tick();counts(m->before);
+        if(m->n)m->op->fn(m->n,m->state,NULL);
+        counts(m->after);m->end=tick();
+    }
+    counts(last);uint64_t end=tick(),end_utc=utc();
+    park();
+    uint64_t post=tick(),post_utc=utc();int post_ac=ac();check(post_ac,"AC disconnected");
+    check(last[0]>first[0] && last[1]>first[1],"Missing burst counters");
+    for(int i=0;i<8;i++) {
+        Mark *m=points+i;
+        check(!memcmp(m->state,m->want,sizeof(m->state)),"ADD output mismatch");
+        check(m->before[0]<=m->after[0] && m->before[1]<=m->after[1],"Counter regression");
+        uint64_t sum=0;for(unsigned j=0;j<8;j++)sum=sum*33+m->state[j];
+        unsigned scale=m->scale;
+        const char *phase=scale==0?"empty":scale==1?"N":scale==2?"2N":"4N";
+        fprintf(out,"%d,%d,%s,burst,%s,%s,%u,0,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%s,%s,%"PRIxPTR",348,%"PRIxPTR",%d,%d,-1,-1",
+                block,rep*8+i,phase,m->op->name,m->op->name,m->op->lanes,m->n,64*m->n,m->n?66*m->n+21:0,
+                sum,m->input,m->code,(uintptr_t)m->op->fn,(uintptr_t)memory,pre_ac,post_ac);
+        uint64_t times[]={pid,tid,num,den,pre,start,end,post,pre_utc,start_utc,end_utc,post_utc,m->begin,m->end,LEAD,
+                          last[0]-first[0],last[1]-first[1],m->after[0]-m->before[0],m->after[1]-m->before[1]};
+        for(unsigned j=0;j<sizeof(times)/sizeof(times[0]);j++)fprintf(out,",%"PRIu64,times[j]);
+        fputc('\n',out);
+    }
+    check(!fflush(out)&&!ferror(out),"Cannot persist burst");
+}
+#endif
 int main(int argc,char **argv) {
-    check(argc==4,"operators smoke|pilot 0|1|2 NEW.csv");
-    int smoke=!strcmp(argv[1],"smoke");
-    check((smoke&&!strcmp(argv[2],"0"))||(!strcmp(argv[1],"pilot")&&(!strcmp(argv[2],"1")||!strcmp(argv[2],"2"))),"Wrong mode");
+    check(argc==4,"operators smoke|pilot|burst 0|1|2 NEW.csv");
+    int smoke=!strcmp(argv[1],"smoke"),continuous=0;
+#if defined(__APPLE__) || defined(TEST_ADD_BURST)
+    continuous=!strcmp(argv[1],"burst");
+#endif
+    check((smoke&&!strcmp(argv[2],"0"))||((continuous||!strcmp(argv[1],"pilot"))&&(!strcmp(argv[2],"1")||!strcmp(argv[2],"2"))),"Wrong mode");
     int block=argv[2][0]-'0';init(smoke);
     void *raw=malloc(4096+16383);check(raw!=NULL,"Allocation");
     void *mem=(void*)(((uintptr_t)raw+16383)&~(uintptr_t)16383);
@@ -174,7 +234,11 @@ int main(int argc,char **argv) {
     out=fopen(argv[3],"wx");check(out!=NULL,"Need new CSV");
 #endif
     fputs("block,position,phase,suite,id,kernel,lanes,data_bytes,iterations,operations,model_instructions,checksum,input_sha256,code_sha256,pc,code_bytes,buffer,ac_before,ac_after,start_core,end_core,pid,kernel_tid,ns_num,ns_den,pre_tick,start_tick,end_tick,post_tick,pre_utc_ns,start_utc_ns,end_utc_ns,post_utc_ns,body_start,body_end,lead_iterations,self_instructions,self_cycles,body_instructions,body_cycles\n",out);
-    if(smoke){for(int i=0;i<11;i++)sample(out,mem,cases+i,0,i,1);} else {
+    if(smoke){for(int i=0;i<11;i++)sample(out,mem,cases+i,0,i,1);}
+#if defined(__APPLE__) || defined(TEST_ADD_BURST)
+    else if(continuous){for(int i=0;i<5;i++)burst(out,mem,block,i);}
+#endif
+    else {
         const unsigned scales[]={0,1,2,4};
         for(int pos=0;pos<7;pos++)for(int phase=0;phase<4;phase++)
             sample(out,mem,cases+(block==1?pos:6-pos),block,pos,scales[block==1?phase:3-phase]);

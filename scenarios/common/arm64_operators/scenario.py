@@ -14,8 +14,11 @@ class NativeScenario(core.app_scenario.Scenario):
         mode = Params.get(self.module, "operators")
         if mode == "0":
             self.prepare_reference()
-        elif mode in ("1", "2"):
-            self.pilot = mode == "2"
+        elif mode in ("1", "2", "3"):
+            self.burst = mode == "3"
+            self.pilot = mode in ("2", "3")
+            if self.burst and self.platform.lower() != 'macos':
+                raise ValueError('Continuous ADD qualification is Mac-only')
             if (self.training_mode == "1" or self.collection_enabled == "0"
                     or Params.get("global", "iterations") != "1" or Params.get("global", "attempts") != "1"):
                 raise ValueError("operators requires one collected attempt")
@@ -33,7 +36,7 @@ class NativeScenario(core.app_scenario.Scenario):
                 raise ValueError("operators=1 requires no power mode override")
             self.prepare_operators()
         else:
-            raise ValueError("operators must be 0, 1 or 2")
+            raise ValueError("operators must be 0, 1, 2 or 3")
         super().setUp()
 
     def prepare_operators(self):
@@ -58,7 +61,7 @@ class NativeScenario(core.app_scenario.Scenario):
             files.extend([src / "protocol.py", Path("scenarios", "macos", self.module, "run_operators.py")])
             self.operator_command = ["/usr/bin/python3", f'"{target}/run_operators.py" "{self.dut_data_path}"']
             if self.pilot:
-                self.operator_command[1] += ' --pilot'
+                self.operator_command[1] += ' --burst' if self.burst else ' --pilot'
         else:
             if not self.pilot:
                 files.append(resources / 'operators.asm')
@@ -75,14 +78,18 @@ class NativeScenario(core.app_scenario.Scenario):
     def runTest(self):
         if not self.operator_command:
             return self.run_reference()
-        logging.info('Recording CPU pilot: 2 blocks' if self.pilot else 'Recording ARM64 lookup + loads: 12 blocks each')
+        logging.info('Recording ADD burst qualification: 2 blocks' if self.burst else
+                     'Recording CPU pilot: 2 blocks' if self.pilot else 'Recording ARM64 lookup + loads: 12 blocks each')
         self._call(self.operator_command, timeout=3600)
         self.operator_recorded = True
 
     def tearDown(self):
         super().tearDown()
         if getattr(self, "operator_recorded", False):
-            verifier = pilot if self.pilot else protocol
-            seconds = verifier.verify_archive(self.result_dir, self.mac)
-            logging.info('Verified %s (%.9f s measured); PMU eligibility pending',
-                         '2 pilot recordings and 56 windows' if self.pilot else '24 recordings and 648 windows', seconds)
+            if self.pilot:
+                seconds = pilot.verify_archive(self.result_dir, self.mac, self.burst)
+                label = '2 recordings and 10 ADD bursts' if self.burst else '2 pilot recordings and 56 windows'
+            else:
+                seconds = protocol.verify_archive(self.result_dir, self.mac)
+                label = '24 recordings and 648 windows'
+            logging.info('Verified %s (%.9f s measured); PMU eligibility pending', label, seconds)

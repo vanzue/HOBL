@@ -72,7 +72,47 @@ def verify_block(folder, block, mac):
     return total
 
 
-def verify_archive(root, mac):
+def verify_bursts(folder, block):
+    data = rows(folder / 'windows.csv')
+    require(block in BLOCKS and len(data) == 40, 'Expected five complete ADD bursts')
+    require(len({(r['pid'], r['kernel_tid'], r['buffer'], r['ns_num'], r['ns_den']) for r in data}) == 1,
+            'Unexpected thread or clock change')
+    sequence = [(op, phase, scale) for op in ('add1', 'add8') for phase, scale in PHASES]
+    total = 0.0
+    previous = 0
+    for rep in range(5):
+        part = data[8*rep:8*rep+8]
+        order = sequence[::-1] if (rep+block-1) % 2 else sequence
+        keys = ('pre_tick', 'start_tick', 'end_tick', 'post_tick', 'pre_utc_ns', 'start_utc_ns',
+                'end_utc_ns', 'post_utc_ns', 'self_cycles', 'self_instructions')
+        require(len({tuple(r[k] for k in keys) for r in part}) == 1, 'Burst boundaries disagree')
+        first = part[0]
+        pre, start, end, post = [int(first[k]) for k in keys[:4]]
+        require(previous < pre < start < end < post, 'Burst order')
+        previous = start
+        for i, (r, (op, phase, scale)) in enumerate(zip(part, order)):
+            verify_code(r)
+            n = scale * (BASE[op] if rep == 4 else {'add1': 65539, 'add8': 393219}[op])
+            require((int(r['block']), int(r['position']), r['suite'], r['kernel'], r['id'], r['phase']) ==
+                    (block, rep*8+i, 'burst', op, op, phase), 'Wrong ADD schedule')
+            require((int(r['iterations']), int(r['lanes']), int(r['operations']), int(r['model_instructions'])) ==
+                    (n, int(op[-1]), n*64, 66*n+21 if n else 0), 'Wrong ADD quantity')
+            require(r['ac_before'] == r['ac_after'] == '1' and int(r['lead_iterations']) == 6291456,
+                    'Power or warmup changed')
+            a, b = int(r['body_start']), int(r['body_end'])
+            require(previous <= a < b <= end, 'Missing or overlapping ADD interval')
+            previous = b
+            if n:
+                require(int(r['body_cycles']) > 0 and int(r['body_instructions']) > 0, 'Missing self counts')
+                total += (b-a) * int(r['ns_num']) / int(r['ns_den']) / 1e9
+        for k in ('instructions', 'cycles'):
+            require(int(first['self_'+k]) > sum(int(r['body_'+k]) for r in part), 'Invalid outer counter')
+        previous = post
+    return total
+
+
+def verify_archive(root, mac, burst=False):
+    require(not burst or mac, 'ADD burst mode is Mac-only')
     out = Path(root) / 'arm64-operators'
     verify_smoke(out)
     machine = json.loads((out / 'machine.json').read_text(encoding='utf-8-sig'))
@@ -84,8 +124,8 @@ def verify_archive(root, mac):
                 'Best Performance overlay not verified')
     total = 0.0
     for block in BLOCKS:
-        folder = out / f'pilot-{block:02d}'
-        total += verify_block(folder, block, mac)
+        folder = out / (('burst' if burst else 'pilot') + f'-{block:02d}')
+        total += verify_bursts(folder, block) if burst else verify_block(folder, block, mac)
         if mac:
             trace = folder / 'operators.trace.zip'
             tables = {t.get('schema') for t in ET.parse(folder / 'toc.xml').iter('table')}
