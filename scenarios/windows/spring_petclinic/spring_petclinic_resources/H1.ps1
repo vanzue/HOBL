@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 param([Parameter(Mandatory)][ValidateSet('compile','qualify','score')][string]$Stage,
       [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$workspaceDrive,
-      [string]$expectedVolumeId, [string]$expectedFileSystem, [object]$foregroundMonitor)
+      [string]$expectedVolumeId, [string]$expectedFileSystem, [object]$foregroundMonitor, [switch]$StateReplay)
 $ErrorActionPreference = 'Stop'
 function log { process { Write-Host $_ } }
 foreach ($k in 'JAVA_TOOL_OPTIONS','_JAVA_OPTIONS','JDK_JAVA_OPTIONS','MAVEN_OPTS','MAVEN_ARGS','MAVEN_EXT_CLASS_PATH') {
@@ -24,7 +24,8 @@ if ((Get-FileHash -LiteralPath $agent).Hash -ne '37ae2f374ad77e85c59c6e5b4656522
 if ($Stage -eq 'compile') {
     New-Item -ItemType Directory -Path $dir | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot\s14.tsv","$PSScriptRoot\expected.sha" -Destination $dir
-    & "$bin\javac.exe" -encoding UTF-8 -cp $agent -d $classes "$PSScriptRoot\H1Watch.java" "$PSScriptRoot\H1Replay.java" *> "$dir\compile.log"
+    if ($StateReplay) {Copy-Item -LiteralPath "$PSScriptRoot\prefix.tsv","$PSScriptRoot\prefix.sha" -Destination $dir}
+    & "$bin\javac.exe" -encoding UTF-8 -cp $agent -d $classes "$PSScriptRoot\H1Watch.java" "$PSScriptRoot\H1Replay.java" "$PSScriptRoot\H1Prefix.java" *> "$dir\compile.log"
     if ($LASTEXITCODE) { throw ' ERROR - H1 compile failed' }
     "Premain-Class: H1Watch`nCan-Retransform-Classes: true`n" | Set-Content -LiteralPath "$dir\manifest" -Encoding ascii
     & "$bin\jar.exe" cfm "$dir\watch.jar" "$dir\manifest" -C $classes . *> "$dir\jar.log"
@@ -38,6 +39,9 @@ function PowerEdge([string]$Name) {
     "$([datetime]::UtcNow.ToString('o'))`t$Name`t$state" | Add-Content -LiteralPath "$dir\power.tsv" -Encoding utf8
     if ($state -ne 'Online') {throw 'H1 requires AC'}
 }
+$stateMode=Test-Path -LiteralPath "$dir\prefix.tsv"
+$orders=if ($stateMode) {'BDPT','BDTP','DPTB','PTBD','TBPD'}else{'ABCD','ABDC','BCAD','CDBA','DACB'}
+$arms=if ($stateMode) {'B','D','P','T','Dp','Tp'}else{'A','B','C','D','Dp'}
 $diagnostic = if ($Stage -eq 'qualify') {'Q0'} else {'D1'}
 $tracedir = (New-Item -ItemType Directory -Path "$dir\$diagnostic").FullName
 $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
@@ -57,6 +61,7 @@ function Cell([string]$Round,[string]$Arm,[bool]$Tracing) {
     $cellDir=(New-Item -ItemType Directory -Path "$dir\$Round\$Arm").FullName
     $opts=@()
     if ($Tracing) {
+        if ($stateMode) { $opts += '--enable-native-access=ALL-UNNAMED' }
         $opts += "-XX:StartFlightRecording=settings=$PSScriptRoot\concurrency.jfc,filename=$cellDir\replay.jfr,dumponexit=true,paired=true"
         $opts += '-Xlog:jfr+startup=off'
         $opts += "-Xlog:gc+init,gc+task,safepoint:file=$cellDir\gc.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
@@ -80,13 +85,16 @@ try {
     $total=0L
     if ($Stage -eq 'score') {
         $round=0
-        foreach ($sequence in 'ABCD','ABDC','BCAD','CDBA','DACB') {
+        foreach ($sequence in $orders) {
             $round++
             foreach ($arm in $sequence.ToCharArray()) {
                 $ns=Cell "S$round" ([string]$arm) $false
                 if ($round -gt 1) { $total += $ns }
             }
-            if ($round -gt 1) { $null=Cell "S$round" 'Dp' $false }
+            if ($round -gt 1) {
+                $monitors=if (!$stateMode) {'Dp'} elseif ($round%2 -eq 0) {'Dp','Tp'} else {'Tp','Dp'}
+                foreach ($monitor in $monitors) { $null=Cell "S$round" $monitor $false }
+            }
         }
     }
     $foregroundMonitor.EnterPhase('test')
@@ -96,7 +104,7 @@ try {
     Recorder @('-start',"${profile}!PairedPmu.Verbose",'-filemode','-instancename',$instance) 'wpr-start'
     try {
         CheckSession 'pmc-start'
-        foreach ($arm in 'A','B','C','D','Dp') { $null=Cell $diagnostic $arm $true }
+        foreach ($arm in $arms) { $null=Cell $diagnostic $arm $true }
         CheckSession 'pmc-end'
     } finally {
         Recorder @('-stop',"$tracedir\replay.etl",'-compress','-instancename',$instance) 'wpr-stop'
@@ -109,5 +117,7 @@ try {
     }
     Write-Host "H1 COMPLETE $Stage"
 } finally {
-    if (Test-Path -LiteralPath "$dir\state.bin") {Remove-Item -LiteralPath "$dir\state.bin"}
+    foreach ($name in 'state.bin','prefix.bin') {
+        if (Test-Path -LiteralPath "$dir\$name") {Remove-Item -LiteralPath "$dir\$name"}
+    }
 }

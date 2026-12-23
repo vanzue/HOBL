@@ -51,6 +51,15 @@ class PairedMacTests(unittest.TestCase):
                 s.runTest()
                 self.assertEqual([c.args[0][1].split()[-1] for c in s._call.call_args_list], labels)
 
+    def test_state_replay_upload_and_command(self):
+        for mode,count,status in [('stateq','1','qualify'),('states','5','score')]:
+            s=self.scenario(h1=mode,loops=count,concurrency_trace='1');s.setUp()
+            files={PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list}
+            self.assertTrue({'prefix.tsv','prefix.sha','H1Prefix.java','H1Watch.java','H1Replay.java'}<=files)
+            s._call.return_value='H1 COMPLETE '+status;s.runTest()
+            self.assertIn('h1_mac.py" '+mode,s._call.call_args.args[0][1])
+            with self.assertRaises(ValueError):self.scenario(h1=mode,loops='2',concurrency_trace='1').setUp()
+
     def test_h1_modes(self):
         for stage, count in [('qualify','1'), ('score','5')]:
             s=self.scenario(h1=stage, loops=count, concurrency_trace='1')

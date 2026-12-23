@@ -29,14 +29,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'workspace_filesystem', '')
     Params.setDefault(module, 'affinity_mask', '')
     Params.setDefault(module, 'thread_pin', '')
-    Params.setDefault(module, 'h1', 'off', valOptions=['off', 'qualify', 'score'])
+    Params.setDefault(module, 'h1', 'off', valOptions=['off', 'qualify', 'score', 'stateq', 'states'])
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
-        self.h1 = Params.get(self.module, 'h1')
+        mode = Params.get(self.module, 'h1')
+        self.state_replay = mode in ('stateq', 'states')
+        self.h1 = {'stateq':'qualify', 'states':'score'}.get(mode, mode)
         if self.h1 not in ('off','qualify','score'):
             raise ValueError('Unexpected H1 stage')
         unlock = Params.get(self.module, 'core_freq_unlock').strip()
@@ -193,7 +195,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
         if self.paired_ac:
             if self.h1 != 'off':
-                for name in ('H1Watch.java', 'H1Replay.java', 's14.tsv', 'expected.sha'):
+                inputs = ('prefix.tsv', 'prefix.sha') if self.state_replay else ()
+                for name in ('H1Watch.java', 'H1Replay.java', 'H1Prefix.java', 's14.tsv', 'expected.sha') + inputs:
                     self._upload(fr'scenarios\common\petclinic_trace\h1\{name}', self.target, check_modified=False)
                 self._upload(fr'scenarios\windows\{self.module}\{self.resources}\H1.ps1', self.target, check_modified=False)
             self._upload(r'scenarios\common\petclinic_trace\PetClinicEvidence.java', self.target, check_modified=False)
@@ -225,7 +228,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         if self.h1 != 'off':
             try:
-                self._call(['pwsh', f'-NoProfile -File "{self.target}\\H1.ps1" -Stage compile{self.drive_arg}'])
+                state_flag = ' -StateReplay' if self.state_replay else ''
+                self._call(['pwsh', f'-NoProfile -File "{self.target}\\H1.ps1" -Stage compile{self.drive_arg}{state_flag}'])
                 steps = ['anchor', 'qualify'] if self.h1 == 'qualify' else ['score']
                 for loop, step in enumerate(steps, 1):
                     cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '

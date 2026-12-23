@@ -22,7 +22,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
-    Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score'])
+    Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
     def setUp(self):
@@ -35,7 +35,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('paired_ac and concurrency_trace must be 0/1; concurrency_trace requires paired_ac=1')
         self.paired_ac = paired == '1'
         self.concurrency_trace = trace == '1'
-        self.h1 = Params.get(self.module, 'h1')
+        self.mode = Params.get(self.module, 'h1')
+        self.h1 = {'stateq':'qualify', 'states':'score'}.get(self.mode, self.mode)
         if self.h1 != 'off' and (self.h1 not in ('qualify','score') or not self.paired_ac or
                                 not self.concurrency_trace or self.loops != ('1' if self.h1 == 'qualify' else '5')):
             raise ValueError('H1 requires paired diagnostic collection after qualification or five scoring rounds')
@@ -75,8 +76,9 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                               r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
             if self.h1 != 'off':
                 files.append(os.path.join(source, 'h1_mac.py'))
+                extra = ('prefix.tsv','prefix.sha') if self.mode in ('stateq','states') else ()
                 files.extend(fr'scenarios\common\petclinic_trace\h1\{name}' for name in
-                             ('H1Watch.java','H1Replay.java','s14.tsv','expected.sha'))
+                             ('H1Watch.java','H1Replay.java','H1Prefix.java','s14.tsv','expected.sha') + extra)
             for path in files:
                 self._upload(path, self.target, check_modified=False)
 
@@ -87,7 +89,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         if self.h1 != 'off':
             try:
-                out = self._call(['/usr/bin/python3', f'"{self.target}/h1_mac.py" {self.h1}'],
+                out = self._call(['/usr/bin/python3', f'"{self.target}/h1_mac.py" {self.mode}'],
                                  timeout=3600, fail_on_exception=False)
                 if not isinstance(out, str) or f'H1 COMPLETE {self.h1}' not in out.splitlines():
                     raise RuntimeError('H1 did not complete')

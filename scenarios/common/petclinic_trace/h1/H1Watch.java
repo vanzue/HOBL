@@ -50,12 +50,22 @@ public final class H1Watch {
             if(wanted.put(name,new Entry())!=null) throw new IllegalStateException("Repeated S14 class");
         }
         if(wanted.size()!=1188) throw new IllegalStateException("Unexpected S14 size");
+        Map<String,Entry> prefix=new LinkedHashMap<>();
+        if(Files.isRegularFile(dir.resolve("prefix.tsv"))){
+            for(String line:Files.readAllLines(dir.resolve("prefix.tsv"))){
+                String name=line.split("\t")[1].replace('.','/');
+                if(wanted.containsKey(name)||prefix.put(name,new Entry())!=null)throw new IllegalStateException("Overlapping prefix");
+            }
+            if(prefix.size()!=5495)throw new IllegalStateException("Wrong prefix count");
+        }
         Tap before=new Tap(wanted,false),after=new Tap(wanted,true);
         Runtime.getRuntime().addShutdownHook(new Thread(()->{
             try {
                 var hash=MessageDigest.getInstance("SHA-256");var hex=HexFormat.of();
+                for(var group:List.of(wanted,prefix)){
+                if(group.isEmpty())continue;
                 var data=new ArrayList<String>();data.add("name\tinput\toutput\tbytes\torder\tutc_ms\ttid\tmain\tapp\tsource\tduplicates\tpid");
-                for(var item:wanted.entrySet()) {
+                for(var item:group.entrySet()) {
                     Entry e=item.getValue();
                     synchronized(e) {
                         data.add(String.join("\t",item.getKey().replace('/','.'),
@@ -65,9 +75,14 @@ public final class H1Watch {
                             ""+e.main,""+e.app,""+e.source,""+e.duplicates,""+ProcessHandle.current().pid()));
                     }
                 }
-                Files.write(dir.resolve("observed.tsv"),data,StandardOpenOption.CREATE_NEW);
+                Files.write(dir.resolve(group==wanted?"observed.tsv":"prefix-observed.tsv"),data,StandardOpenOption.CREATE_NEW);
+                }
             } catch(Exception ex) {ex.printStackTrace();}
         },"H1-evidence"));
+        if(!prefix.isEmpty()){
+            inst.addTransformer(new Tap(prefix,false),false);
+            inst.addTransformer(new Tap(prefix,true),true);
+        }
         inst.addTransformer(before,false);
         // The JVM invokes the retransformation-capable group after all incapable ones.
         // Neither tap initiates a retransform or changes any class.

@@ -96,13 +96,27 @@ public class H1Replay {
             dest[0]=buf.get(ValueLayout.JAVA_LONG,0);dest[1]=buf.get(ValueLayout.JAVA_LONG,8);
         }
     }
+    // On Windows Instant.now() can repeat an entire 17-point burst. Use the precise
+    // UTC API only for state diagnostics, not for the monotonic interval or scores.
+    static final class PreciseUtc {
+        final MethodHandle fn;
+        final MemorySegment value=Arena.global().allocate(8,8);
+        PreciseUtc(){
+            var lib=Path.of(System.getenv("SystemRoot"),"System32","kernel32.dll");
+            var sym=SymbolLookup.libraryLookup(lib,Arena.global()).find("GetSystemTimePreciseAsFileTime").orElseThrow();
+            fn=Linker.nativeLinker().downcallHandle(sym,FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        }
+        long read()throws Throwable{
+            fn.invokeExact(value);return (value.get(ValueLayout.JAVA_LONG,0)-116444736000000000L)*100L;
+        }
+    }
     static long utc(){Instant now=Instant.now();return now.getEpochSecond()*1_000_000_000L+now.getNano();}
     // Bracket wall time with the same monotonic clock as the loop. Only sample
     // outside both guard sleeps. Offline: QPC/ETL on Windows, XRRun/UTC on Mac.
-    static void anchors(long[] sample) {
+    static void anchors(long[] sample,PreciseUtc precise)throws Throwable {
         for (int i=0;i<sample.length;i+=3) {
             sample[i]=System.nanoTime();
-            sample[i+1]=utc();
+            sample[i+1]=precise==null?utc():precise.read();
             sample[i+2]=System.nanoTime();
         }
     }
@@ -114,8 +128,11 @@ public class H1Replay {
         write(out.resolve("clock.tsv"),lines.toString());
     }
     static void run(Path dir,Path out,String arm,boolean trace)throws Throwable{
-        require(Set.of("A","B","C","D","Dp","smoke").contains(arm),"Unexpected arm");
-        boolean smoke=arm.equals("smoke"),zip=smoke||arm.equals("B")||arm.startsWith("D"),live=smoke||arm.equals("C")||arm.startsWith("D");
+        boolean state=Files.isRegularFile(dir.resolve("prefix.tsv"));
+        var allowed=state?Set.of("B","D","P","T","Dp","Tp","smoke"):Set.of("A","B","C","D","Dp","smoke");
+        require(allowed.contains(arm),"Unexpected arm");
+        boolean prior=arm.equals("P")||arm.startsWith("T");
+        boolean smoke=arm.equals("smoke"),zip=state||smoke||arm.equals("B")||arm.startsWith("D"),live=smoke||arm.equals("C")||arm.startsWith("D")||arm.startsWith("T");
         var inputs=load(dir);var transform=transformer();var z=new Inflater(true);
         ClassLoader loader=H1Replay.class.getClassLoader();ProtectionDomain domain=H1Replay.class.getProtectionDomain();
         int from=smoke?525:0,limit=smoke?549:COUNT;
@@ -124,17 +141,22 @@ public class H1Replay {
         var mac=trace&&System.getProperty("os.name").startsWith("Mac")?new Counters():null;
         long[] before=new long[2],after=new long[2];
         long[] first=new long[3*17],last=new long[3*17];
+        var precise=state&&trace&&System.getProperty("os.name").startsWith("Windows")?new PreciseUtc():null;
         var event=trace?new Batch():null;long pid=ProcessHandle.current().pid();
         if(trace){event.arm=arm;event.classes=limit-from;event.pid=pid;require(event.isEnabled(),"JFR batch event disabled");}
         // Link/initialize measurement helpers, never the workload, before the first guard.
         // Prime the JFR sleep commit as well as the native counter call site.
         for(int i=0;i<64;i++) {
             if(mac!=null)mac.read(before);
+            if(precise!=null)precise.read();
             require(mx.getCurrentThreadCpuTime()>=0,"CPU clock failed");
             if(trace){event.begin();event.end();}
         }
-        if(trace){Thread.sleep(2);Thread.sleep(2);anchors(first);}
-        long pre=System.nanoTime();if(trace)Thread.sleep(35);
+        H1Prefix prefix=state?new H1Prefix(dir):null;
+        if(trace){Thread.sleep(2);Thread.sleep(2);}
+        if(prior)prefix.apply(transform,loader,domain,trace);
+        if(trace)anchors(first,precise);
+        long pre=System.nanoTime();if(trace||state)Thread.sleep(35);
         long start=System.nanoTime();if(trace)event.begin();
         long cpu=mx.getCurrentThreadCpuTime();if(mac!=null)mac.read(before);
         long t0=System.nanoTime();
@@ -148,8 +170,9 @@ public class H1Replay {
         if(trace)event.end();long end=System.nanoTime();
         if(trace)Thread.sleep(35);long post=System.nanoTime();
         long wall=t1-t0;
-        if(trace){anchors(last);event.commit();writeAnchors(out,first,last);}
+        if(trace){anchors(last,precise);event.commit();writeAnchors(out,first,last);}
         z.end();
+        if(state)prefix.receipt(out,prior,t0);
         require(pre<=start && start<=t0 && t0<t1 && t1<=end && end<=post,"Clock order");
         var hash=MessageDigest.getInstance("SHA-256");int n=0,bytes=0;
         for(int i=from;i<limit;i++){
@@ -165,7 +188,10 @@ public class H1Replay {
     }
     public static void main(String[] args)throws Throwable{
         Path dir=Path.of(args[1]);
-        if(args[0].equals("prepare"))prepare(dir,Path.of(args[2]),Boolean.parseBoolean(args[3]));
+        if(args[0].equals("prepare")){
+            prepare(dir,Path.of(args[2]),Boolean.parseBoolean(args[3]));
+            if(Files.isRegularFile(dir.resolve("prefix.tsv")))H1Prefix.prepare(dir,Path.of(args[2]),Boolean.parseBoolean(args[3]));
+        }
         else if(args[0].equals("run"))run(dir,Path.of(args[2]),args[3],Boolean.parseBoolean(args[4]));
         else throw new IllegalArgumentException("Unexpected command");
     }

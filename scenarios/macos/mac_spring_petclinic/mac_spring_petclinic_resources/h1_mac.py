@@ -76,7 +76,11 @@ def cell(label,arm,recording=None):
     return int(r['wall_ns'])
 
 
-def main(stage):
+def main(mode):
+    prefix=mode in ('stateq','states')
+    stage={'stateq':'qualify','states':'score'}.get(mode,mode)
+    orders=('BDPT','BDTP','DPTB','PTBD','TBPD') if prefix else ('ABCD','ABDC','BCAD','CDBA','DACB')
+    arms=['B','D','P','T','Dp','Tp'] if prefix else ['A','B','C','D','Dp']
     require(stage in ('qualify','score') and platform.machine()=='arm64' and sys.platform=='darwin','Expected Mac ARM64 H1')
     require(not any(os.environ.get(k) for k in ('JAVA_TOOL_OPTIONS','_JAVA_OPTIONS','JDK_JAVA_OPTIONS','MAVEN_OPTS','MAVEN_ARGS','MAVEN_EXT_CLASS_PATH')),'Unexpected Java override')
     OUT.mkdir();CLASSES.mkdir();power('before')
@@ -84,9 +88,9 @@ def main(stage):
     (OUT/'power-settings.txt').write_text(settings)
     require({s.split()[1] for s in settings.split('AC Power:')[1].splitlines() if s.strip().startswith(('powermode ','lowpowermode ','highpowermode '))}=={'0'},'Expected Automatic AC')
     require(hashlib.sha256(AGENT.read_bytes()).hexdigest()=='37ae2f374ad77e85c59c6e5b46565226c3ac3cb460ac19de0bcb844ac2f43e33','Agent hash')
-    for name in ('s14.tsv','expected.sha'):
+    for name in ('s14.tsv','expected.sha')+(('prefix.tsv','prefix.sha') if prefix else ()):
         (OUT/name).write_bytes((SRC/name).read_bytes())
-    run([BIN/'javac','-encoding','UTF-8','-cp',AGENT,'-d',CLASSES,SRC/'H1Watch.java',SRC/'H1Replay.java',SRC/'PetClinicGate.java'],OUT/'compile.log')
+    run([BIN/'javac','-encoding','UTF-8','-cp',AGENT,'-d',CLASSES,SRC/'H1Watch.java',SRC/'H1Replay.java',SRC/'H1Prefix.java',SRC/'PetClinicGate.java'],OUT/'compile.log')
     for kind,clazz in [('watch','H1Watch'),('gate','PetClinicGate')]:
         mf=OUT/(kind+'.mf');mf.write_text('Premain-Class: '+clazz+'\nCan-Retransform-Classes: true\n\n')
         run([BIN/'jar','cfm',OUT/(kind+'.jar'),mf,'-C',CLASSES,'.'],OUT/(kind+'-jar.log'))
@@ -99,19 +103,22 @@ def main(stage):
         run([BIN/'java','-cp',CP,'H1Replay','prepare',OUT,REPO,str(qualify).lower()],OUT/'prepare.log')
         cell('check','smoke');total=0
         if not qualify:
-            for i,order in enumerate(('ABCD','ABDC','BCAD','CDBA','DACB'),1):
+            for i,order in enumerate(orders,1):
                 for a in order:
                     elapsed=cell('S'+str(i),a)
                     if i>1:total+=elapsed
-                if i>1:cell('S'+str(i),'Dp')
+                if i>1:
+                    monitors=(['Tp','Dp'] if i%2 else ['Dp','Tp']) if prefix else ['Dp']
+                    for a in monitors:cell('S'+str(i),a)
         recorder=pmc.instruments()
-        for a in ['A','B','C','D','Dp']:
+        for a in arms:
             cell('Q0' if qualify else 'D1',a,recorder)
         power('after')
         if not qualify:(DATA/'mac_spring_petclinic_results.csv').write_text(f'scenario_runtime,{total/1e9:.9f}\n')
         print('H1 COMPLETE '+stage,flush=True)
     finally:
-        if state.exists():state.unlink()
+        for temp in (state,OUT/'prefix.bin'):
+            if temp.exists():temp.unlink()
 
 
 if __name__=='__main__':main(sys.argv[1])

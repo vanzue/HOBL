@@ -197,6 +197,18 @@ class VolumePrepTests(unittest.TestCase):
                     for arg in ('-affinityMask', '-concurrencyTrace', '-pairedPmu'):
                         self.assertNotIn(arg, cmd)
 
+    def test_state_prefix_is_explicit_and_scoped(self):
+        for mode, loops, names in [('stateq','1',['anchor','qualify']),('states','5',['score'])]:
+            s=self._paired(h1=mode,loops=loops,arm4a='1',concurrency_trace='1',paired_pmu='1')
+            s.setUp()
+            self.assertTrue(s.state_replay)
+            s._call=Mock(side_effect=['compiled']+[f'H1 COMPLETE {k}\nFOREGROUND VALID loop={i}' for i,k in enumerate(names,1)])
+            s.runTest()
+            self.assertIn('-StateReplay',s._call.call_args_list[0].args[0][1])
+            self.assertEqual(len(s._call.call_args_list),len(names)+1)
+            with self.assertRaises(ValueError):
+                self._paired(h1=mode,loops='2',arm4a='1',concurrency_trace='1',paired_pmu='1').setUp()
+
     def test_h1_foreground_and_capture(self):
         for stage, loops, steps in [('qualify','1',['anchor','qualify']), ('score','5',['score'])]:
             s=self._paired(h1=stage, loops=loops, arm4a='1', concurrency_trace='1', paired_pmu='1')
