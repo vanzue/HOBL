@@ -198,4 +198,8 @@ EOF
 
 log "✓ Metrics saved to: $METRICS_FILE"
 
+# Lab evidence only, outside both timers. Do not export raw Surefire properties.
+if [ -n "${1:-}" ]; then
+    "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicCases.java" "$LOG_DIR" "$1" "$MAVEN_TEST_LOG" "$build_real" "$test_real" || exit 1
+fi
 exit 0

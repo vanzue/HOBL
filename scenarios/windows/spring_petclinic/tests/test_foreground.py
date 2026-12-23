@@ -9,12 +9,13 @@ from types import ModuleType
 from unittest.mock import Mock, patch
 
 
-def scenario(value, *, cold=False):
+def scenario(value, *, cold=False, verify='0'):
     core, app, params = (ModuleType(name) for name in ('core', 'core.app_scenario', 'core.parameters'))
     core.app_scenario = app
     app.Scenario = type('Scenario', (), {'setUp': lambda self: None})
     params.Params = Mock()
-    params.Params.get.side_effect = lambda _, key: {'platform': 'windows', 'loops': '2', 'foreground': value}[key]
+    params.Params.get.side_effect = lambda _, key: {
+        'platform': 'windows', 'loops': '2', 'foreground': value, 'verify_cases': verify}[key]
     source = Path(__file__).resolve().parents[1] / 'spring_petclinic.py'
     spec = importlib.util.spec_from_file_location('spring_petclinic', source)
     module = importlib.util.module_from_spec(spec)
@@ -57,6 +58,16 @@ class ForegroundTests(unittest.TestCase):
         self.assertIn('spring_petclinic_prep.ps1', obj._call.call_args.args[0][1])
         with self.assertRaises(ValueError):
             scenario('maybe')
+
+    def test_evidence_on_both_arms(self):
+        for enabled in ('0', '1'):
+            obj = scenario(enabled, verify='1')
+            obj._call.side_effect = [f'CASES VALID S{i}\nFOREGROUND VALID loop={i}' for i in (1, 2)]
+            obj.runTest()
+            self.assertIn('-evidenceLoop 2 ', obj._call.call_args.args[0][1])
+            obj._call.side_effect = ['FOREGROUND VALID loop=1']
+            with self.assertRaisesRegex(RuntimeError, 'test evidence'):
+                obj.runTest()
 
     def test_missing_or_wrong_receipt_fails_without_fallback(self):
         for response in (None, '', 'FOREGROUND VALID loop=10', 'FOREGROUND VALID loop=2'):

@@ -20,6 +20,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'verify_cases', '0')
     Params.setDefault(module, 'foreground', '0', desc='Verify a visible foreground console for each Maven run.')
 
 
@@ -31,6 +32,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if foreground not in ('0', '1', 'false', 'true'):
             raise ValueError('spring_petclinic:foreground must be 0/1 or false/true')
         self.foreground = foreground in ('1', 'true')
+        self.verify_cases = Params.get(self.module, 'verify_cases') == '1'
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -49,11 +51,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
-        elif self.foreground:
+        elif self.foreground or self.verify_cases:
             # A cached prep may predate the monitor. Do not reinstall the JDK or Maven cache.
             source = os.path.join('scenarios', 'windows', self.module, self.resources)
-            for name in ('spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'):
+            names = ['spring_petclinic_run.ps1']
+            if self.foreground:
+                names.extend(['spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'])
+            for name in names:
                 self._upload(os.path.join(source, name), self.target, check_modified=False)
+        if self.verify_cases:
+            self._upload(r'scenarios\common\PetClinicCases.java', self.target, check_modified=False)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
@@ -66,7 +73,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
             cmd = f"{self.target}\\{self.module}_run.ps1"
             if self.foreground:
                 cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
+            if self.verify_cases:
+                cmd += f' -evidenceLoop {loop}'
             output = self._call(['pwsh', f'{cmd} -startTime {start_time}'], fail_on_exception=False)
+            if self.verify_cases and (not isinstance(output, str) or f'CASES VALID S{loop}' not in output.splitlines()):
+                raise RuntimeError(f'Missing test evidence for loop {loop}')
             if self.foreground and (not isinstance(output, str) or
                                     f'FOREGROUND VALID loop={loop}' not in output.splitlines()):
                 raise RuntimeError(f'Missing foreground confirmation for loop {loop}')

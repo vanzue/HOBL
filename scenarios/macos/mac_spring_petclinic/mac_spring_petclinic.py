@@ -20,12 +20,14 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'verify_cases', '0')
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        self.verify_cases = Params.get(self.module, 'verify_cases') == '1'
 
         self.target = f"{self.dut_exec_path}/{self.resources}"
 
@@ -45,6 +47,12 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
 
+        if self.verify_cases:
+            # Refresh individual scripts, not the directory containing the prepared JDK.
+            run = os.path.join('scenarios', 'macos', self.module, self.resources, f'{self.module}_run.sh')
+            for path in (run, r'scenarios\common\PetClinicCases.java'):
+                self._upload(path, self.target, check_modified=False)
+
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
 
@@ -52,7 +60,12 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     def runTest(self):
         for i in range(int(self.loops)):
             logging.info(f"Running loop {i + 1}")
-            self._call(["zsh", f"{self.target}/{self.module}_run.sh"], fail_on_exception=False)
+            cmd = f'{self.target}/{self.module}_run.sh'
+            if self.verify_cases:
+                cmd += f' S{i + 1}'
+            output = self._call(['zsh', cmd], fail_on_exception=False)
+            if self.verify_cases and (not isinstance(output, str) or f'CASES VALID S{i + 1}' not in output.splitlines()):
+                raise RuntimeError(f'Missing test evidence for loop {i + 1}')
 
 
     def tearDown(self):

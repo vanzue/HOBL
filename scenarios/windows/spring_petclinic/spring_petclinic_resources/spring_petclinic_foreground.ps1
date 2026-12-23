@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][ValidateRange(1, 2147483647)][int]$loop,
     [Parameter(Mandatory)][string]$startTime,
+    [int]$evidenceLoop = 0,
     [guid]$runId
 )
 
@@ -69,7 +70,7 @@ try {
     $monitor = [PetClinicForeground]::new()
     $workload = Get-Command -Name "$PSScriptRoot\spring_petclinic_run.ps1" -CommandType ExternalScript
     if (!$workload.Parameters.ContainsKey('foregroundMonitor')) { throw ' ERROR - Stale PetClinic run script' }
-    & $workload -startTime $startTime -foregroundMonitor $monitor *>> $output
+    & $workload -startTime $startTime -evidenceLoop $evidenceLoop -foregroundMonitor $monitor *>> $output
     if ($LASTEXITCODE -ne 0) { throw " ERROR - PetClinic exited with code $LASTEXITCODE" }
     if (!$monitor.Completed -or ($monitor.HeldPhases -join ',') -ne 'clean,build,test') {
         throw ' ERROR - Missing foreground validation for clean, build or test'

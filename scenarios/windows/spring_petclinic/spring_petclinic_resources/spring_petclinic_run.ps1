@@ -4,6 +4,7 @@
 param(
     [string]$logFile = "",
     [string]$startTime = (Get-Date).ToString("o"),
+    [int]$evidenceLoop = 0,
     [object]$foregroundMonitor
 )
 
@@ -255,4 +256,9 @@ Add-Content -Path $timeTraceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
 
+# Lab evidence only: retain test identities and coverage after the original timers stop.
+if ($evidenceLoop) {
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicCases.java" "$scriptDrive\hobl_data" "S$evidenceLoop" $mavenTestLog $buildTime $testTime
+    if ($LASTEXITCODE) { throw ' ERROR - Failed to verify PetClinic workload' }
+}
 Exit 0
