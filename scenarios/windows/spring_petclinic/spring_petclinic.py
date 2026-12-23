@@ -20,12 +20,17 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
+    Params.setDefault(module, 'foreground', '0', desc='Verify a visible foreground console for each Maven run.')
 
 
     def setUp(self):
         # Get parameters
         self.platform = Params.get('global', 'platform')
         self.loops = Params.get(self.module, 'loops')
+        foreground = Params.get(self.module, 'foreground').strip().lower()
+        if foreground not in ('0', '1', 'false', 'true'):
+            raise ValueError('spring_petclinic:foreground must be 0/1 or false/true')
+        self.foreground = foreground in ('1', 'true')
 
         self.target = f"{self.dut_exec_path}\\{self.resources}"
 
@@ -44,6 +49,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
             finally:
                 self._copy_data_from_remote(self.result_dir)
             self.createPrepStatusControlFile(self.prep_version)
+        elif self.foreground:
+            # A cached prep may predate the monitor. Do not reinstall the JDK or Maven cache.
+            source = os.path.join('scenarios', 'windows', self.module, self.resources)
+            for name in ('spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'):
+                self._upload(os.path.join(source, name), self.target, check_modified=False)
 
         # Call base class setUp() to dump config, call tool callbacks, and start measurment
         core.app_scenario.Scenario.setUp(self)
@@ -51,9 +61,15 @@ class SpringPetClinic(core.app_scenario.Scenario):
 
     def runTest(self):
         start_time = datetime.now().astimezone().isoformat()
-        for i in range(int(self.loops)):
-            logging.info(f"Running loop {i + 1}")
-            self._call(["pwsh", f"{self.target}\\{self.module}_run.ps1 -startTime {start_time}"], fail_on_exception=False)
+        for loop in range(1, int(self.loops) + 1):
+            logging.info(f"Running loop {loop}")
+            cmd = f"{self.target}\\{self.module}_run.ps1"
+            if self.foreground:
+                cmd = f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop}'
+            output = self._call(['pwsh', f'{cmd} -startTime {start_time}'], fail_on_exception=False)
+            if self.foreground and (not isinstance(output, str) or
+                                    f'FOREGROUND VALID loop={loop}' not in output.splitlines()):
+                raise RuntimeError(f'Missing foreground confirmation for loop {loop}')
 
 
     def tearDown(self):

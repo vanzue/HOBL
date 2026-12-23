@@ -3,7 +3,8 @@
 
 param(
     [string]$logFile = "",
-    [string]$startTime = (Get-Date).ToString("o")
+    [string]$startTime = (Get-Date).ToString("o"),
+    [object]$foregroundMonitor
 )
 
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
@@ -138,6 +139,7 @@ try {
 # buffer and is lost on RPC timeout. Build/test phases below are wrapped in
 # Measure-Command which DISCARDS stdout entirely, so file redirection is the
 # only way to capture their output.
+if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
 "-- Maven clean output: $mavenCleanLog" | log
@@ -148,6 +150,7 @@ check($lastexitcode)
 # ============================================================================
 # Build phase (timed)
 # ============================================================================
+if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
 "-- spring_petclinic build started" | log
 Write-RunPhaseMarker "phase.run_prep.end"
 Write-RunPhaseMarker "phase.run_build.start"
@@ -166,6 +169,7 @@ if ($LASTEXITCODE -ne 0) {
 $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
 "-- spring_petclinic build completed in ${buildTime}s" | log
 Write-RunPhaseMarker "phase.run_build.end"
+if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
 Write-RunPhaseMarker "phase.run_test.start"
 
 # ============================================================================
@@ -184,6 +188,7 @@ if ($LASTEXITCODE -ne 0) {
     Exit 1
 }
 Write-RunPhaseMarker "phase.run_test.end"
+if ($foregroundMonitor) { $foregroundMonitor.Finish() }
 Write-RunPhaseMarker "phase.run_results.start"
 
 $testTime = [math]::Round($testDuration.TotalSeconds, 2)

@@ -43,6 +43,19 @@ git checkout 1a87d2987d2cb7bd4247859db286b068cad1c40c
 .\mvnw.cmd -Dmaven.repo.local=..\m2-cache test -o
 ```
 
+## Optional foreground execution (Windows)
+
+Use `spring_petclinic:foreground=1` on a dedicated, unlocked interactive desktop.
+The default (`0`) keeps the original background launch. Each foreground loop
+opens one visible console, acquires focus before `clean`, and monitors focus
+through `package` and `test` without trying to reacquire it. The Maven commands,
+timing boundaries, JDK, repository and power settings are unchanged.
+
+If focus is lost, the console is minimized, the session locks or disconnects,
+or monitoring fails, the loop fails rather than falling back to background.
+Check `foreground-<loop>.json` and `foreground-<loop>.log` in the results.
+Only compare successful runs with matching workload revisions and test results.
+
 ## Notes
 
 - The `package`/`test` phases run offline (`-o`) against the pre-populated cache.

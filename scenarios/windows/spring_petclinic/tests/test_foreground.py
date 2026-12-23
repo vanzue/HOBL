@@ -1,0 +1,67 @@
+# Copyright (c) Microsoft. All rights reserved.
+# Licensed under the MIT license. See LICENSE file in the project root for full license information.
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock, patch
+
+
+def scenario(value, *, cold=False):
+    core, app, params = (ModuleType(name) for name in ('core', 'core.app_scenario', 'core.parameters'))
+    core.app_scenario = app
+    app.Scenario = type('Scenario', (), {'setUp': lambda self: None})
+    params.Params = Mock()
+    params.Params.get.side_effect = lambda _, key: {'platform': 'windows', 'loops': '2', 'foreground': value}[key]
+    source = Path(__file__).resolve().parents[1] / 'spring_petclinic.py'
+    spec = importlib.util.spec_from_file_location('spring_petclinic', source)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {x.__name__: x for x in (core, app, params)}):
+        spec.loader.exec_module(module)
+    obj = module.SpringPetClinic()
+    obj.dut_exec_path = r'C:\hobl_bin'
+    obj.result_dir = 'results'
+    obj.checkPrepStatus = Mock(return_value=cold)
+    obj.createPrepStatusControlFile = Mock()
+    obj._upload = Mock()
+    obj._copy_data_from_remote = Mock()
+    obj._call = Mock()
+    obj.setUp()
+    return obj
+
+
+class ForegroundTests(unittest.TestCase):
+    def test_default_launch(self):
+        obj = scenario('0')
+        obj.runTest()
+        obj._upload.assert_not_called()
+        self.assertEqual(obj._call.call_count, 2)
+        for call in obj._call.call_args_list:
+            self.assertIn('spring_petclinic_run.ps1 -startTime ', call.args[0][1])
+
+    def test_cached_foreground_refreshes_scripts_and_checks_each_loop(self):
+        obj = scenario('true')
+        self.assertEqual({Path(c.args[0]).name for c in obj._upload.call_args_list},
+                         {'spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs'})
+        obj.createPrepStatusControlFile.assert_not_called()
+        obj._call.side_effect = ['FOREGROUND VALID loop=1\r\n', 'FOREGROUND VALID loop=2\n']
+        obj.runTest()
+        for loop, call in enumerate(obj._call.call_args_list, 1):
+            self.assertIn(f'foreground.ps1" -loop {loop} ', call.args[0][1])
+
+    def test_cold_prep_and_invalid_settings(self):
+        obj = scenario('1', cold=True)
+        obj.createPrepStatusControlFile.assert_called_once_with(obj.prep_version)
+        self.assertIn('spring_petclinic_prep.ps1', obj._call.call_args.args[0][1])
+        with self.assertRaises(ValueError):
+            scenario('maybe')
+
+    def test_missing_or_wrong_receipt_fails_without_fallback(self):
+        for response in (None, '', 'FOREGROUND VALID loop=10', 'FOREGROUND VALID loop=2'):
+            obj = scenario('1')
+            obj._call.return_value = response
+            with self.assertRaisesRegex(RuntimeError, 'loop 1'):
+                obj.runTest()
+            obj._call.assert_called_once()
