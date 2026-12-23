@@ -4,7 +4,7 @@ from scenarios.common.arm64_operators.scenario import NativeScenario
 
 class MacArm64Compute(NativeScenario):
     module = __module__.split(".")[-1]
-    Params.setDefault(module, "operators", "0", desc="Capture lookup + loads with CPU Counters.", valOptions=["0", "1"])
+    Params.setDefault(module, "operators", "0", desc="0: reference, 1: lookup + loads, 2: two-block Super CPI pilot.", valOptions=["0", "1", "2"])
 
     def prepare_reference(self):
         self._upload(r"scenarios\common\arm64_reference", self.dut_exec_path, check_modified=False)

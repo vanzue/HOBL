@@ -49,6 +49,10 @@ def record(recorder, exe, folder, suite, block):
 
 
 def main(root):
+    pilot_mode = sys.argv[2:] == ['--pilot']
+    require(pilot_mode or len(sys.argv) == 2, 'Unexpected mode')
+    if pilot_mode:
+        import pilot
     require(sys.platform == "darwin" and platform.machine() == "arm64", "Native Apple Silicon required")
     out = root / "arm64-operators"
     out.mkdir()
@@ -58,12 +62,13 @@ def main(root):
     print(f"ARM64 tools: {cc}; recorder: {recorder}", flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "operators"
+        c_file, asm = ('pilot.c','pilot.S') if pilot_mode else ('meter.c','operators.S')
         subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-std=c11",
-                        "-O2", "-Wall", "-Wextra", HERE / "meter.c", HERE / "operators.S",
+                        "-O2", "-Wall", "-Wextra", HERE / c_file, HERE / asm,
                         "-framework", "CoreFoundation", "-framework", "IOKit", "-o", exe],
                        check=True, timeout=180)
         subprocess.run([exe, "smoke", "0", out / "smoke.csv"], check=True, timeout=60)
-        cases = verify_smoke(out)
+        cases = pilot.verify_smoke(out) if pilot_mode else verify_smoke(out)
         topology = {"hw.nperflevels": int(output("/usr/sbin/sysctl", "-n", "hw.nperflevels"))}
         for i in range(topology["hw.nperflevels"]):
             for field in ("name", "logicalcpu"):
@@ -76,12 +81,15 @@ def main(root):
                        binary_sha256=hashlib.sha256(exe.read_bytes()).hexdigest())
         (out / "machine.json").write_text(json.dumps(machine, indent=2))
         runtime = 0.0
-        for block in BLOCKS:
-            for suite in SUITES:
+        for block in (pilot.BLOCKS if pilot_mode else BLOCKS):
+            for suite in (('pilot',) if pilot_mode else SUITES):
                 folder = out / f"{suite}-{block:02d}"
                 print(f"Recording {folder.name}", flush=True)
                 record(recorder, exe, folder, suite, block)
-                runtime += verify_block(folder, suite, block, cases[suite], mac=True)
+                if pilot_mode:
+                    runtime += pilot.verify_block(folder, block, mac=True)
+                else:
+                    runtime += verify_block(folder, suite, block, cases[suite], mac=True)
         print(f"=== ARM64 Operators Metrics Summary: scenario_runtime = {runtime:.9f} s (measure windows) ===")
         (root / "mac_arm64_compute_results.csv").write_text(f"scenario_runtime,{runtime:.9f}\n")
 

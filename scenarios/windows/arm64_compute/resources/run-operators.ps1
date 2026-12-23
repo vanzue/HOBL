@@ -1,8 +1,15 @@
-param([Parameter(Mandatory)][string]$OutputRoot)
+param([Parameter(Mandatory)][string]$OutputRoot, [switch]$Pilot)
 $ErrorActionPreference = 'Stop'
 if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw ' ERROR - Native ARM64 shell required' }
 $out = (New-Item -ItemType Directory -Path (Join-Path $OutputRoot 'arm64-operators')).FullName
-$pin = Get-Content -LiteralPath "$PSScriptRoot\operators.json" -Raw | ConvertFrom-Json -AsHashtable
+if ($Pilot) {
+    $manifest = 'pilot.json'; $asm = 'pilot.asm'; $meter = 'pilot.c'
+    $blocks = 1..2; $suites = @('pilot'); $smokeRows = 11
+} else {
+    $manifest = 'operators.json'; $asm = 'operators.asm'; $meter = 'meter.c'
+    $blocks = 1..12; $suites = @('lookup','loads'); $smokeRows = 96
+}
+$pin = Get-Content -LiteralPath "$PSScriptRoot\$manifest" -Raw | ConvertFrom-Json -AsHashtable
 $vswhere = (Get-Command vswhere.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (!$vswhere) { $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe' }
 if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw ' ERROR - Cannot locate vswhere' }
@@ -11,7 +18,9 @@ if (!$vs) { throw ' ERROR - Missing MSVC ARM64 toolchain' }
 $dev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
 $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
 $profile = (Get-Item -LiteralPath "$PSScriptRoot\petclinic_arm64_pmc.wprp").FullName
-foreach ($file in $dev, "$PSScriptRoot\operators.asm", "$PSScriptRoot\meter.c", "$PSScriptRoot\fixture.h", "$PSScriptRoot\reference.inc") {
+$inputs = @($dev, "$PSScriptRoot\$asm", "$PSScriptRoot\$meter")
+if (!$Pilot) { $inputs += @("$PSScriptRoot\fixture.h", "$PSScriptRoot\reference.inc") }
+foreach ($file in $inputs) {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw " ERROR - Missing input: $file" }
 }
 Write-Host "ARM64 tools: $dev; recorder: $wpr; profile: $profile"
@@ -66,14 +75,16 @@ $oldPath = $env:Path
 Push-Location -LiteralPath $work
 try {
     $env:Path = "$(Split-Path -Parent $vswhere);$oldPath"
-    $lookup = (Get-Content -LiteralPath "$PSScriptRoot\reference.inc") -replace ':$', ''
-    $lookup + '        END' | Set-Content -LiteralPath 'lookup.inc' -Encoding ascii
-    & $env:ComSpec /d /c "call `"$dev`" -arch=arm64 >nul && where.exe armasm64 && where.exe cl && armasm64 -nologo `"$PSScriptRoot\operators.asm`" kernels.obj && cl /std:c11 /O2 /MT `"$PSScriptRoot\meter.c`" kernels.obj bcrypt.lib /link /INCREMENTAL:NO /OUT:operators.exe" *> "$out\build.log"
+    if (!$Pilot) {
+        $lookup = (Get-Content -LiteralPath "$PSScriptRoot\reference.inc") -replace ':$', ''
+        $lookup + '        END' | Set-Content -LiteralPath 'lookup.inc' -Encoding ascii
+    }
+    & $env:ComSpec /d /c "call `"$dev`" -arch=arm64 >nul && where.exe armasm64 && where.exe cl && armasm64 -nologo `"$PSScriptRoot\$asm`" kernels.obj && cl /std:c11 /O2 /MT `"$PSScriptRoot\$meter`" kernels.obj bcrypt.lib /link /INCREMENTAL:NO /OUT:operators.exe" *> "$out\build.log"
     if ($LASTEXITCODE) { throw " ERROR - ARM64 operator build failed; see $out\build.log" }
     & .\operators.exe smoke 0 "$out\smoke.csv"
     if ($LASTEXITCODE) { throw ' ERROR - Operator self-check failed' }
     $smoke = @(Import-Csv -LiteralPath "$out\smoke.csv")
-    if ($smoke.Count -ne 96 -or @($smoke.kernel | Sort-Object -Unique).Count -ne $pin.kernels.Count) {
+    if ($smoke.Count -ne $smokeRows -or @($smoke.kernel | Sort-Object -Unique).Count -ne $pin.kernels.Count) {
         throw ' ERROR - Incomplete operator self-check'
     }
     foreach ($row in $smoke) {
@@ -82,7 +93,11 @@ try {
             throw " ERROR - Loaded code differs from frozen $($row.kernel)"
         }
     }
-    Get-Topology | Export-Csv -LiteralPath "$out\topology.csv" -NoTypeInformation
+    $topo = @(Get-Topology)
+    $topo | Export-Csv -LiteralPath "$out\topology.csv" -NoTypeInformation
+    if ($Pilot -and ($topo.Count -ne 20 -or @($topo | Where-Object { $_.cpu -eq 19 -and $_.efficiency -eq 1 }).Count -ne 1)) {
+        throw ' ERROR - CPU19 is not the expected target'
+    }
     $machine = @{
         os = 'Windows'; system = [Environment]::OSVersion.VersionString; host = $env:COMPUTERNAME
         cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
@@ -92,8 +107,8 @@ try {
     $machine | ConvertTo-Json | Set-Content -LiteralPath "$out\machine.json" -Encoding utf8
     Invoke-Wpr @('-pmcsources') "$out\sources.txt"
     $runtime = 0.0
-    foreach ($block in 1..12) {
-        foreach ($suite in 'lookup', 'loads') {
+    foreach ($block in $blocks) {
+        foreach ($suite in $suites) {
             $label = '{0}-{1:d2}' -f $suite, $block
             $dir = (New-Item -ItemType Directory -Path (Join-Path $out $label)).FullName
             $instance = "HOBL-Operators-$([guid]::NewGuid())"
@@ -111,7 +126,9 @@ try {
                 Invoke-Wpr @('-stop', "$dir\operators.etl", '-compress', '-instancename', $instance) "$dir\stop.txt"
             }
             foreach ($row in (Import-Csv -LiteralPath "$dir\windows.csv")) {
-                if ($row.phase -eq 'measure') {
+                if ($Pilot -and $row.phase -ne 'empty') {
+                    $runtime += ([long]$row.body_end - [long]$row.body_start) * [double]$row.ns_num / [double]$row.ns_den / 1e9
+                } elseif ($row.phase -eq 'measure') {
                     $runtime += ([long]$row.end_tick - [long]$row.start_tick) * [double]$row.ns_num / [double]$row.ns_den / 1e9
                 }
             }
@@ -125,7 +142,7 @@ try {
 } finally {
     Pop-Location
     $env:Path = $oldPath
-    foreach ($file in 'lookup.inc', 'kernels.obj', 'meter.obj', 'operators.exe') {
+    foreach ($file in 'lookup.inc', 'kernels.obj', 'meter.obj', 'pilot.obj', 'operators.exe') {
         $path = Join-Path $work $file
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
     }
