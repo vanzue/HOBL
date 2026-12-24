@@ -15,12 +15,12 @@ OUTPUT = Path('/Users/Shared/hobl_data/pmu-inventory.json')
 KPEP = Path('/usr/share/kpep')
 INFO = ('hw.cpufamily', 'hw.cputype', 'hw.cpusubtype', 'hw.cpusubfamily', 'hw.logicalcpu',
         'hw.physicalcpu', 'hw.nperflevels', 'hw.model', 'hw.targettype', 'machdep.cpu.brand_string')
-EVENT = re.compile(r'INST|RETIR|CYCL|BRANCH|MISP|PRED|CACHE|L1[DI]|L2|L3|LLC|REFILL|MISS|TLB|STALL|UOP|FETCH|FLUSH|FRONT.?END|BACK.?END', re.I)
+EVENT_KEYS = ('events', 'event_list', 'eventlist', 'pmu_events')
 COUNTER = re.compile(r'CPU|counter|bottleneck|PMU|PMC|cache|branch|instruction|processor trace|cycle|hardware event', re.I)
 XCODE = re.compile(r'/Applications/Xcode[^/]*\.app/Contents/Developer')
 
 
-def query(args, developer=None, seconds=15):
+def run_query(args, developer=None, seconds=15):
     env = dict(os.environ, LC_ALL='C', LANG='C')
     if developer:
         env['DEVELOPER_DIR'] = developer
@@ -28,8 +28,13 @@ def query(args, developer=None, seconds=15):
         result = subprocess.run(args, env=env, capture_output=True, text=True, errors='replace',
                                 timeout=seconds, check=False, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return type(error).__name__, ''
-    return result.returncode, (result.stdout + '\n' + result.stderr).strip()
+        return type(error).__name__, '', ''
+    return result.returncode, result.stdout, result.stderr
+
+
+def query(args, developer=None, seconds=15):
+    rc, out, err = run_query(args, developer, seconds)
+    return rc, (out + '\n' + err).strip()
 
 
 def hardware():
@@ -61,51 +66,65 @@ def summarize_catalog(raw, name):
     catalog = plistlib.loads(raw)
     if not isinstance(catalog, dict):
         return dict(result, status='unexpected-root')
-    result['keys'] = list(catalog)
-    meta, targets = {}, []
-    for key, value in catalog.items():
-        # Hardware definitions only; never copy entire system files or embedded binaries.
-        if key.lower() not in ('events', 'event_list', 'eventlist', 'pmu_events'):
-            obj = as_json(value)
-            if len(json.dumps(obj)) <= 8192:
-                meta[key] = obj
+    result.update(keys=list(catalog), catalog_name=catalog.get('name'),
+                  version=as_json(catalog.get('version')), internal=catalog.get('internal'))
+    system = catalog.get('system')
+    cpu = system.get('cpu') if isinstance(system, dict) else None
+    # Do not filter by name or by the size of the enclosing 'system' dictionary.
+    # Fixed counters, unnumbered entries, masks and aliases matter as much as numbered events.
+    for prefix, section in (('system.cpu.', cpu), ('', catalog)):
+        if not isinstance(section, dict):
             continue
-        if isinstance(value, dict):
-            records = value.items()
-        elif isinstance(value, list):
-            records = enumerate(value)
-        else:
-            continue
-        result['event_count'] = len(value)
-        for index, item in records:
-            info = as_json(item)
-            if EVENT.search(str(index)) or EVENT.search(json.dumps(info)):
-                targets.append(dict(key=index, definition=info))
-    result.update(status='parsed', metadata=meta, candidates=targets)
-    return result
-
-
-def catalogs(folder):
-    try:
-        entries = sorted(folder.iterdir())
-    except OSError as exc:
-        return dict(status=type(exc).__name__, catalogs=[])
-    items = []
-    for path in entries:
-        # Only Apple ARM event catalogs and the corresponding index in this directory.
-        if not re.fullmatch(r'[a-zA-Z0-9_.+-]+\.plist', path.name) or path.is_symlink() or not path.is_file():
-            continue
-        if not re.match(r'(?i)^(?:a\d|m\d|t\d|apple|arm|cpu|index|kpep|events|default|famil)', path.name):
-            items.append(dict(file=path.name, status='name-only'))
-            continue
-        try:
-            if path.stat().st_size > 8*1024*1024:
-                items.append(dict(file=path.name, status='oversize'))
+        for key in EVENT_KEYS:
+            events = section.get(key)
+            if not isinstance(events, (list, dict)) or not events:
                 continue
-            items.append(summarize_catalog(path.read_bytes(), path.name))
-        except (OSError, ValueError, TypeError, plistlib.InvalidFileException) as exc:
-            items.append(dict(file=path.name, status=type(exc).__name__))
-    return dict(status='listed', catalogs=items)
+            metadata = {k: as_json(v) for k, v in section.items() if k not in EVENT_KEYS and k != 'system'}
+            return dict(result, status='parsed', source=prefix + key, metadata=metadata,
+                        event_count=len(events), events=as_json(events))
+    return dict(result, status='no-event-list', cpu_keys=list(cpu) if isinstance(cpu, dict) else [])
+
+
+def catalog_name(hw):
+    fields = ('hw.cputype', 'hw.cpusubtype', 'hw.cpufamily')
+    return 'cpu_' + '_'.join(format(int(hw[key]) & 0xffffffff, 'x') for key in fields) + '.plist'
+
+
+def host_catalog(folder, hw):
+    try:
+        name = catalog_name(hw)
+    except (KeyError, TypeError, ValueError):
+        return dict(status='unknown-cpu')
+    path = folder / name
+    try:
+        if path.is_symlink() or not path.is_file():
+            return dict(file=name, status='not-regular-file')
+        if path.stat().st_size > 1024 * 1024:
+            return dict(file=name, status='oversize')
+        return summarize_catalog(path.read_bytes(), name)
+    except (OSError, ValueError, TypeError, plistlib.InvalidFileException) as exc:
+        return dict(file=name, status=type(exc).__name__)
+
+
+def cpu_options(location, developer, queries):
+    # Accept only a documented, targetless display query. No recording fallback or retry.
+    help_text = ' '.join(queries['record']['lines'])
+    if (queries['record']['status'] != 0 or queries['templates']['status'] != 0
+            or 'When --show-recording-options is provided, no recording is started' not in help_text
+            or 'CPU Counters' not in queries['templates']['lines']):
+        return dict(status='not-queried', reason='required help text or template missing')
+    args = ['record', '--template', 'CPU Counters', '--show-recording-options']
+    rc, out, err = run_query([location, *args], developer, seconds=60)
+    # Keep JSON separate from warnings. Even an empty or non-JSON reply is useful evidence.
+    result = dict(status=rc, args=args)
+    for key, data in (('stdout', out), ('stderr', err)):
+        data = data.replace('\\/', '/') if '\\/Users\\/' in data else data
+        if '/Users/' in data:
+            result[key + '_redacted'] = True
+            data = re.sub(r'/Users/[^\s"\']+', '<user-path>', data)
+        result[key + '_truncated'] = len(data) > 1024 * 1024
+        result[key] = data[:1024 * 1024]
+    return result
 
 
 def instruments():
@@ -138,11 +157,13 @@ def instruments():
             else:
                 args = [location,'help',topic]
             rc, result = query(args, dev, seconds=90)
-            # Help only: no 'record' invocation, no device enumeration or bundle paths from user locations.
+            # Only version, help and lists here; no device enumeration or user paths.
             lines = [v.strip() for v in result.splitlines() if v.strip() and '/Users/' not in v]
             if topic in ('templates', 'instruments'):
                 lines = [x for x in lines if COUNTER.search(x)]
             tool['queries'][topic] = dict(status=rc, lines=lines[:170])
+        if tool['bundle'] == 'Xcode.app':
+            tool['cpu_options'] = cpu_options(location, dev, tool['queries'])
         reports.append(tool)
     return reports
 
@@ -150,9 +171,11 @@ def instruments():
 def main():
     if sys.platform != 'darwin' or platform.machine() != 'arm64':
         raise RuntimeError('Expected native macOS ARM64')
-    report = dict(schema=1, os=platform.mac_ver()[0], hardware=hardware(),
+    if OUTPUT.exists():
+        raise FileExistsError('Inventory output already exists')
+    report = dict(schema=2, os=platform.mac_ver()[0], hardware=hardware(),
                   source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
-    report['kpep'] = catalogs(KPEP)
+    report['kpep'] = host_catalog(KPEP, report['hardware'])
     report['xcode'] = instruments()
     with OUTPUT.open('x', encoding='utf-8') as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
