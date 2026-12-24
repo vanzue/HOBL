@@ -1,0 +1,52 @@
+<?xml version='1.0' encoding='utf-8'?>
+<WindowsPerformanceRecorder Version="1.0">
+  <Profiles>
+    <SystemCollector Id="PetClinicKernel" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="384" />
+    </SystemCollector>
+    <EventCollector Id="PetClinicEvents" Name="PetClinic concurrency">
+      <BufferSize Value="1024" />
+      <Buffers Value="128" />
+    </EventCollector>
+    <SystemProvider Id="PairedSwitches">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+      </Keywords>
+    </SystemProvider>
+    <MicroArchitecturalConfig Id="HoblArmStallSources" Strict="true">
+      <ProfileSources Architecture="ARM" Description="Only for the inventoried N1X X925 and A725 pair">
+        <ProfileSource Name="HoblStallFe23" Event="0x23" Interval="0x02000003" AllowsHalt="false" Persist="false" />
+        <ProfileSource Name="HoblStallBe24" Event="0x24" Interval="0x02000003" AllowsHalt="false" Persist="false" />
+      </ProfileSources>
+    </MicroArchitecturalConfig>
+    <HardwareCounter Id="PairedArm64" Strict="true">
+      <MicroArchitecturalConfigId Value="HoblArmStallSources" />
+      <Counters>
+        <Counter Value="InstructionRetired" />
+        <Counter Value="CycleCount" />
+        <Counter Value="HoblStallFe23" />
+        <Counter Value="HoblStallBe24" />
+      </Counters>
+      <Events>
+        <Event Value="CSwitch" />
+      </Events>
+    </HardwareCounter>
+    <EventProvider Id="PetClinicPhases" Name="9f0f6e2e-8d06-4d2f-b8f5-6f1f2d5a1c01" Level="5" />
+    <Profile Id="CpiStall4.Verbose.File" Name="CpiStall4" Description="PetClinic Main - four-source stall counter qualification - switch endpoints only" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="PetClinicKernel">
+          <SystemProviderId Value="PairedSwitches" />
+          <HardwareCounterId Value="PairedArm64" />
+        </SystemCollectorId>
+        <EventCollectorId Value="PetClinicEvents">
+          <EventProviders>
+            <EventProviderId Value="PetClinicPhases" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

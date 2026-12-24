@@ -11,7 +11,8 @@ class VolumePrepTests(unittest.TestCase):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
-                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0')
+                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0',
+                      stall4_q0='0', dut_name='TEST-N1X')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -165,6 +166,55 @@ class VolumePrepTests(unittest.TestCase):
         kw = dict(workspace_drive='D', loops='2', arm4a='1', branchfetch_q0='1',
                   concurrency_trace='1', paired_pmu='1')
         return self._paired(**{**kw, **overrides})
+
+    def _stall4(self, **overrides):
+        return self._branchfetch(**{**dict(branchfetch_q0='0', stall4_q0='1'), **overrides})
+
+    def test_stall4_only_one_d1_base_and_one_d2_with_host_check(self):
+        s = self._stall4()
+        s.setUp()
+        uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+        self.assertTrue({'StallCounters.ps1', 'CpiStall4.wprp', 'petclinic_arm64_concurrency.wprp',
+                         'spring_petclinic_volume.ps1', 'PetClinicEvidence.java'} <= uploaded)
+        self.assertFalse({'CpiBranchFetch.wprp', 'CpiDataRefill.wprp', 'H1.ps1'} & uploaded)
+        s._call = Mock(side_effect=['COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=1',
+                                    'COUNTERS COMPLETE D2 Stall4\nFOREGROUND VALID loop=2'])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        for call, arm in zip(s._call.call_args_list, ['Base', 'Stall4']):
+            self.assertIn(f'-pairedPmu 1 -counterArm {arm} -stallHost TEST-N1X ', call.args[0][1])
+        self.assertEqual(self.providers['trace_providers'], '')
+
+    def test_stall4_disallows_extra_run_or_different_target(self):
+        for kw in [dict(branchfetch_q0='1'), dict(datarefill_q0='1'), dict(stall4_q0='2'), dict(loops='1'),
+                   dict(workspace_drive='E'), dict(workspace_filesystem='NTFS'), dict(iterations='2'), dict(attempts='2'),
+                   dict(arm4a='0'), dict(paired_pmu='0'), dict(recover_22440='1'), dict(h1='score'), dict(platform='macos'),
+                   dict(dut_name=''), dict(dut_name='x -attempts 2'), dict(thread_pin='19:0x7FFFF')]:
+            s = self._stall4(**kw)
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+
+    def test_stall4_refuses_missing_cached_preparation(self):
+        for ready, enabled in [(False, True), (True, False)]:
+            s = self._stall4()
+            s.prep_status_enable = enabled
+            s._check_remote_file_exists.return_value = ready
+            with self.assertRaisesRegex(RuntimeError, 'prepared ReFS'):
+                s.setUp()
+            s._call.assert_called_once()  # volume identity only, never runs the online prep
+            s._upload.assert_not_called()
+
+    def test_stall4_stops_on_first_failed_receipt_and_keeps_evidence(self):
+        for out in [['FOREGROUND VALID loop=1'],
+                    ['COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=1', 'COUNTERS COMPLETE D2 DataRefill\nFOREGROUND VALID loop=2']]:
+            s = self._stall4()
+            s.setUp()
+            s._call = Mock(side_effect=out)
+            with self.assertRaisesRegex(RuntimeError, 'Stall4 Q0 missing receipt'):
+                s.runTest()
+            self.assertEqual(len(out), s._call.call_count)
+            s._copy_data_from_remote.assert_called_once_with(s.result_dir)
 
     def test_datarefill_qualifies_against_unchanged_base(self):
         s = self._branchfetch(branchfetch_q0='0', datarefill_q0='1')

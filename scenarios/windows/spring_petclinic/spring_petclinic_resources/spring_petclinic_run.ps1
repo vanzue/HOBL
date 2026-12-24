@@ -13,7 +13,8 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
-    [ValidateSet('Base','BranchFetch','DataRefill')][string]$counterArm,
+    [ValidateSet('Base','BranchFetch','DataRefill','Stall4')][string]$counterArm,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$stallHost,
     [object]$foregroundMonitor
 )
 
@@ -24,7 +25,10 @@ if ($counterArm -and (!$pairedPmu -or $h1Anchor -or $threadPin -or $affinityMask
         $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS' -or
         ($counterArm -eq 'Base' -and $pairedRound -ne 1) -or
         ($counterArm -ne 'Base' -and $pairedRound -ne 2))) {
-    throw ' ERROR - Expected D1 Base, D2 BranchFetch or DataRefill, no H1 or placement overrides'
+    throw ' ERROR - Expected D1 Base, D2 BranchFetch, DataRefill or Stall4, no H1 or placement overrides'
+}
+if (($counterArm -eq 'Stall4' -and !$stallHost) -or ($stallHost -and $counterArm -notin 'Base','Stall4')) {
+    throw ' ERROR - Unexpected Stall4 round or missing DUT'
 }
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
@@ -133,6 +137,7 @@ function Confirm-PairedCounters([string]$Boundary) {
         $expected = @('CycleCount(42)', 'InstructionRetired(33)')
         if ($counterArm -eq 'BranchFetch') { $expected += 'BranchMisprediction(41)', 'ICacheRefill(26)' }
         if ($counterArm -eq 'DataRefill') { $expected += 'DCacheRefill(28)', 'L2DCacheRefill(64)' }
+        if ($stallHost) { $expected += @(Get-StallBindings $sessions $Boundary) }
         $events = @([regex]::Matches($sessions, '(\w+)\(\d+\)') | ForEach-Object { $_.Value })
         if ([regex]::Matches($sessions, 'Logger Id').Count -ne 1 -or
                 $sessions -notmatch '(?m)^\s*Hook Ids\s*:\s*1316\s*$' -or
@@ -251,6 +256,11 @@ if ($pairedRound) {
     $filesystem = [IO.DriveInfo]::new("${workspaceDrive}:\").DriveFormat
     "workspace=$workspace", "filesystem=$filesystem" | Set-Content -LiteralPath "$pairedDir\workspace.txt"
 }
+if ($stallHost) {
+    . "$PSScriptRoot\StallCounters.ps1"
+    $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
+    Initialize-StallQualification $stallHost "$PSScriptRoot\CpiStall4.wprp"
+}
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
@@ -321,8 +331,8 @@ if ($threadPin) {
 }
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
-    $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
-    $extended = $counterArm -in 'BranchFetch','DataRefill'
+    if (!$stallHost) { $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source }
+    $extended = $counterArm -in 'BranchFetch','DataRefill','Stall4'
     $profileFile = if ($extended) { "Cpi${counterArm}.wprp" } else { 'petclinic_arm64_concurrency.wprp' }
     $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileFile)).FullName
     $instance = "PetClinic-$traceRun"
@@ -337,7 +347,15 @@ if ($recordEtl) {
             Set-Content -LiteralPath "$pairedDir\counter-arm.txt" -Encoding utf8
     }
     if ($pairedPmu) { Invoke-PairedWpr @('-pmcsources') 'pmc-sources' }
-    Invoke-PairedWpr @('-start', "${profile}!$profileName", '-filemode', '-instancename', $instance) 'wpr-start'
+    if ($stallHost) { $stallBefore = Get-StallBaseline }
+    try {
+        Invoke-PairedWpr @('-start', "${profile}!$profileName", '-filemode', '-instancename', $instance) 'wpr-start'
+    } catch {
+        if ($stallHost) {
+            try { Save-StallExit } catch { Write-Warning $_.Exception.Message }
+        }
+        throw
+    }
 }
 $origAffinity = $null
 try {
@@ -470,8 +488,12 @@ try {
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
         if ($counterArm) { $phaseLog | Set-Content -LiteralPath "$pairedDir\phases.csv" -Encoding utf8 -ErrorAction Continue }
-        Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
-        if ($counterArm) {
+        try {
+            Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
+        } finally {
+            if ($stallHost) { Save-StallExit }
+        }
+        if ($counterArm -and !$stallHost) {
             Invoke-PairedWpr @('-pmcsessions') 'pmc-after'
             if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-after.txt").Trim() -ne 'No PMC profile sources are being used.') {
                 throw ' ERROR - PMC session after named stop; not stopping any other session'

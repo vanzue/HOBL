@@ -26,6 +26,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'paired_pmu', '0')
     Params.setDefault(module, 'branchfetch_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'datarefill_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'stall4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -99,13 +100,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
         arm4a = Params.get(ppm, 'arm4a')
         if arm4a not in (None, '', '0', '1'):
             raise ValueError('arm4a must be 0 or 1')
-        branchfetch = Params.get(self.module, 'branchfetch_q0')
-        datarefill = Params.get(self.module, 'datarefill_q0')
-        if (branchfetch, datarefill) not in (('0', '0'), ('1', '0'), ('0', '1')):
-            raise ValueError('branchfetch_q0 and datarefill_q0 must be 0/1 and are mutually exclusive')
-        self.counter_arm = 'BranchFetch' if branchfetch == '1' else None
-        if datarefill == '1':
-            self.counter_arm = 'DataRefill'
+        arms = {name: Params.get(self.module, name.lower() + '_q0')
+                for name in ('BranchFetch', 'DataRefill', 'Stall4')}
+        enabled = [name for name, value in arms.items() if value == '1']
+        if len(enabled) > 1 or any(value not in ('0', '1') for value in arms.values()):
+            raise ValueError('Counter Q0 flags must be 0/1 and are mutually exclusive')
+        self.counter_arm = enabled[0] if enabled else None
+        self.stall_arg = ''
+        if self.counter_arm == 'Stall4':
+            host = Params.get('global', 'dut_name')
+            if self.platform.lower() != 'windows' or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,14}', host):
+                raise ValueError('Stall4 requires a named Windows DUT')
+            self.stall_arg = f' -stallHost {host}'
         if self.counter_arm and (self.h1 != 'off' or arm4a != '1' or not self.paired_pmu or self.loops != '2'
                                  or drive.rstrip(':').upper() != 'D' or thread_pin or affinity_mask
                                  or Params.get(ppm, 'recover_22440') != '0'):
@@ -173,6 +179,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             receipt is not None and self.prep_status_enable and
             not self._check_remote_file_exists(receipt, in_exec_path=False)
         )
+        if self.counter_arm == 'Stall4' and (needs_prep or not self.prep_status_enable):
+            raise RuntimeError('Stall4 requires the prepared ReFS checkout; no extra prep run')
         if needs_prep:
             logging.info("Preparing for first use.")
 
@@ -196,6 +204,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
             if self.concurrency_trace:
                 files.append('concurrency.jfc')
+            if self.counter_arm == 'Stall4':
+                files.append('StallCounters.ps1')
             if self.thread_pin:
                 files.append('PetClinicPinAgent.java')
             for name in files:
@@ -248,7 +258,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 for loop, arm in enumerate(('Base', self.counter_arm), 1):
                     logging.info('%s Q0 diagnostic D%d: %s', self.counter_arm, loop, arm)
                     cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
-                           f'-pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm} '
+                           f'-pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm}{self.stall_arg} '
                            f'-startTime {start_time}{self.drive_arg}')
                     out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=1800)
                     if (not isinstance(out, str) or f'FOREGROUND VALID loop={loop}' not in out.splitlines()
