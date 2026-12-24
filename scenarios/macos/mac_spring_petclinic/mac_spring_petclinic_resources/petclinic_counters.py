@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 RESOURCES = Path(__file__).resolve().parent
 COUNTERS = 'kdebug-counters-with-kdebug-sample'
+SWITCH_TITLE = 'HOBL Bridge4 Boundaries'
 
 
 def instruments():
@@ -55,7 +56,11 @@ def recording_env(tmp, out, phase, role):
     return dict(os.environ, HOBL_PETCLINIC_GATE=str(tmp), JAVA_TOOL_OPTIONS=options)
 
 
-def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=None, *, options=None, progress=None):
+def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=None, *, options=None, progress=None,
+            switch_package=None):
+    if switch_package is not None and (role not in ('package', 'fork') or options is None
+                                       or switch_package.name != 'Bridge4Switch.instrdst' or not switch_package.exists()):
+        raise ValueError('Missing Bridge4 switch package or manual configuration')
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
     notice = 'hobl.petclinic.' + uuid.uuid4().hex
     token, state = ctypes.c_int(), ctypes.c_int()
@@ -81,6 +86,9 @@ def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=Non
             raise RuntimeError('Invalid target JVM identity')
         info.update(pid=pid, java_tid=java_tid, kernel_tid=kernel_tid)
         args = [exe, 'record', '--no-prompt', '--template', 'CPU Counters']
+        if switch_package is not None:
+            args.extend(['--package', str(switch_package), '--instrument', SWITCH_TITLE])
+            info.update(instrument=SWITCH_TITLE, package=switch_package.name)
         if options is not None:
             args.extend(['--recording-options', str(options)])
             info['record_options'] = options.name

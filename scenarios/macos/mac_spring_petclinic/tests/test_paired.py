@@ -18,7 +18,7 @@ spec.loader.exec_module(counters)
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
-                      pmu_inventory='0', bridge4_q0='0', config_check='1',
+                      pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -34,6 +34,30 @@ class PairedMacTests(unittest.TestCase):
         s._upload = Mock()
         s._call = Mock()
         return s
+
+    def test_switch_only_one_macos_diagnostic(self):
+        opts = dict(bridge4_switch_q0='1', loops='1', config_check='0', tools='run_report', concurrency_trace='1')
+        for wrong in [dict(bridge4_q0='1'), dict(bridge4_switch_q0='2'), dict(pmu_inventory='1'), dict(loops='2'),
+                      dict(h1='stateq'), dict(attempts='2'), dict(iterations='2'), dict(platform='windows')]:
+            s = self.scenario(**{**opts, **wrong})
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                s.setUp()
+            s._upload.assert_not_called()
+        s = self.scenario(**opts)
+        s.setUp()
+        files = {PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list}
+        self.assertEqual(len(files), 8)
+        self.assertTrue({'petclinic_bridge4.py','petclinic_switch.py','Bridge4Switch.instrpkg'} <= files)
+        s._call.return_value = 'BRIDGE4 ARCHIVED D1\nPAIRED VALID D1\nBRIDGE4 SWITCH COMPLETE D1'
+        s.runTest()
+        s._call.assert_called_once_with(['/usr/bin/python3', f'-B "{s.target}/petclinic_switch.py"'],
+                                        timeout=3600, fail_on_exception=False)
+        s.result_dir = 'logs'
+        s._copy_data_from_remote = Mock()
+        s._call.return_value = 'BRIDGE4 ARCHIVED D1\nPAIRED VALID D1'
+        with self.assertRaises(RuntimeError):
+            s.runTest()
+        s._copy_data_from_remote.assert_called_once_with('logs')
 
     def test_bridge4_single_diagnostic_and_partial_copy(self):
         s = self.scenario(bridge4_q0='1', config_check='0', loops='1', concurrency_trace='1', tools='run_report')

@@ -44,7 +44,7 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.configuration(json.dumps(cfg), {'events': events})
 
-    def attach(self, directory, options, failed):
+    def attach(self, directory, options, failed, switch_package=None):
         lib = Mock()
         lib.notify_register_check.return_value = 0
 
@@ -77,7 +77,7 @@ class BridgeTests(unittest.TestCase):
         with patch.object(counters.ctypes, 'CDLL', return_value=lib), patch.object(subprocess, 'Popen', side_effect=spawn) as calls:
             def start():
                 counters.capture('xctrace', {}, directory, directory / 'fork.trace', 'fork', ['application'],
-                                 {}, None, options=options, progress=progress)
+                                 {}, None, options=options, progress=progress, switch_package=switch_package)
             if failed:
                 with self.assertRaisesRegex(RuntimeError, 'did not attach'):
                     start()
@@ -89,8 +89,13 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index('--attach') + 1], '45')
             self.assertNotIn('--all-processes', cmd)
             self.assertNotIn('--launch', cmd)
+            if switch_package:
+                self.assertEqual(cmd[5:9], ['--package', str(switch_package), '--instrument', counters.SWITCH_TITLE])
+                self.assertEqual(progress['package'], 'Bridge4Switch.instrdst')
+            else:
+                self.assertNotIn('--package', cmd)
             if options:
-                self.assertEqual(cmd[5:7], ['--recording-options', str(options)])
+                self.assertEqual(cmd[cmd.index('--recording-options') + 1], str(options))
                 self.assertEqual(progress['record_options'], options.name)
             else:
                 self.assertNotIn('--recording-options', cmd)
@@ -104,6 +109,14 @@ class BridgeTests(unittest.TestCase):
             with self.subTest(manual=manual, failed=failed), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp)
                 self.attach(path, path / bridge.OPTIONS if manual else None, failed)
+
+    def test_switch_instrument_attached_without_global_fallback(self):
+        for failed in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                addon = path / 'Bridge4Switch.instrdst'
+                addon.touch()
+                self.attach(path, path / bridge.OPTIONS, failed, addon)
 
     def test_export_switch_and_time_tables_are_not_interchangeable(self):
         for tables in [[counters.COUNTERS, 'counters-profile', 'kdebug-counters-with-time-sample'],

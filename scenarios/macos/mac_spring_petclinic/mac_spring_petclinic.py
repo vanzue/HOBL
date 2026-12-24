@@ -24,6 +24,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'concurrency_trace', '0')
     Params.setDefault(module, 'pmu_inventory', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'bridge4_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'bridge4_switch_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -43,9 +44,11 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('pmu_inventory must be 0/1')
         self.pmu_inventory = inventory == '1'
         bridge = Params.get(self.module, 'bridge4_q0')
-        if bridge not in ('0', '1'):
-            raise ValueError('bridge4_q0 must be 0/1')
-        self.bridge4 = bridge == '1'
+        switch = Params.get(self.module, 'bridge4_switch_q0')
+        if (bridge, switch) not in (('0','0'), ('1','0'), ('0','1')):
+            raise ValueError('bridge4_q0 and bridge4_switch_q0 are mutually exclusive 0/1 flags')
+        self.bridge4_switch = switch == '1'
+        self.bridge4 = bridge == '1' or self.bridge4_switch
         if self.bridge4 and (self.platform.lower() != 'macos' or self.loops != '1' or self.pmu_inventory
                              or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
                              or Params.get('global', 'config_check') != '0'
@@ -104,6 +107,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
                               r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
             if self.bridge4:
                 files.append(os.path.join(source, 'petclinic_bridge4.py'))
+            if self.bridge4_switch:
+                files.extend(os.path.join(source, name) for name in ('petclinic_switch.py', 'Bridge4Switch.instrpkg'))
             if self.h1 != 'off':
                 files.append(os.path.join(source, 'h1_mac.py'))
                 extra = ('prefix.tsv','prefix.sha') if self.mode in ('stateq','states') else ()
@@ -125,9 +130,13 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             return
         if self.bridge4:
             try:
-                script = f'{self.target}/{self.module}_run.sh D1 bridge4'
-                out = self._call(['zsh', script], timeout=3600, fail_on_exception=False)
-                if not isinstance(out, str) or not {'BRIDGE4 ARCHIVED D1', 'PAIRED VALID D1'} <= set(out.splitlines()):
+                cmd = ['zsh', f'{self.target}/{self.module}_run.sh D1 bridge4']
+                required = {'BRIDGE4 ARCHIVED D1', 'PAIRED VALID D1'}
+                if self.bridge4_switch:
+                    cmd = ['/usr/bin/python3', f'-B "{self.target}/petclinic_switch.py"']
+                    required.add('BRIDGE4 SWITCH COMPLETE D1')
+                out = self._call(cmd, timeout=3600, fail_on_exception=False)
+                if not isinstance(out, str) or not required <= set(out.splitlines()):
                     raise RuntimeError('Missing Bridge4 application or archive receipt')
                 return
             except Exception:

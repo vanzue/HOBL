@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<package>
+  <id>org.hobl.petclinic.bridge4.switch</id>
+  <version>1.0</version>
+  <title>HOBL Bridge4 Switch</title>
+  <owner><name>HOBL</name></owner>
+  <import-schema>kdebug-counters-with-kdebug-sample</import-schema>
+  <instrument>
+    <id>org.hobl.petclinic.bridge4.switch.boundaries</id>
+    <title>HOBL Bridge4 Boundaries</title>
+    <category>CPU</category>
+    <purpose>Read the attached JVM's four CPU counters at its own Recount switch boundaries.</purpose>
+    <icon>Generic</icon>
+    <create-table>
+      <id>switch-boundaries</id>
+      <schema-ref>kdebug-counters-with-kdebug-sample</schema-ref>
+      <attribute><name>target</name><string>SINGLE</string></attribute>
+      <attribute><name>codes</name><array>
+        <string>0xc,0x5,0x1</string>
+        <string>0xc,0x1,0x1</string>
+      </array></attribute>
+      <attribute><name>pmc-events</name><array>
+        <string>INST_ALL</string>
+        <string>CORE_ACTIVE_CYCLE</string>
+        <string>ARM_BR_MIS_PRED</string>
+        <string>ARM_L1D_CACHE_REFILL</string>
+      </array></attribute>
+    </create-table>
+    <list>
+      <title>Recount boundaries</title>
+      <table-ref>switch-boundaries</table-ref>
+      <add-all-columns/>
+    </list>
+  </instrument>
+</package>

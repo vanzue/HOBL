@@ -7,9 +7,12 @@ METRICS_FILE="$LOG_DIR/mac_spring_petclinic_results.csv"
 LOG_FILE="$LOG_DIR/mac_spring_petclinic_run.log"
 ROUND_LABEL=${1-}
 COUNTER_ARM=${2-}
-if [ "$#" -gt 2 ] || { [ -n "$COUNTER_ARM" ] && [ "${ROUND_LABEL}:${COUNTER_ARM}" != D1:bridge4 ]; }; then
-    echo ' ERROR - Invalid counter arm'
-    exit 1
+if [ "$#" -gt 2 ]; then echo ' ERROR - Invalid arguments'; exit 1; fi
+if [ -n "$COUNTER_ARM" ]; then
+    case "${ROUND_LABEL}:${COUNTER_ARM}" in
+        D1:bridge4|D1:bridge4-switch) ;;
+        *) echo ' ERROR - Invalid counter arm'; exit 1 ;;
+    esac
 fi
 
 # Create log directory if it doesn't exist
@@ -150,7 +153,9 @@ save_power() {
 run_timed() {
     local phase="$1"
     shift
-    if [ "$COUNTER_ARM" = bridge4 ]; then
+    if [ "$COUNTER_ARM" = bridge4-switch ]; then
+        /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "switch-$phase" "$@"
+    elif [ "$COUNTER_ARM" = bridge4 ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "$phase" "$@"
     elif [ "$ROUND_LABEL" = D1 ]; then
         /usr/bin/python3 "$RESOURCES/petclinic_counters.py" "$ROUND_DIR" "$phase" "$@"
@@ -179,7 +184,7 @@ if [ -n "$ROUND_LABEL" ]; then
         log " ERROR - Paired run requires automatic AC power mode; see power-settings.txt"
         exit 1
     fi
-    if [ "$COUNTER_ARM" = bridge4 ]; then
+    if [ -n "$COUNTER_ARM" ]; then
         # No online prep, checkout changes, alternative agent, or fallback to the guided template.
         if [ -n "${H1_WATCH_DIR-}" ] || [ "$(git rev-parse HEAD)" != 1a87d2987d2cb7bd4247859db286b068cad1c40c ] ||
                 ! git diff --quiet HEAD --; then
@@ -233,7 +238,7 @@ if [ -n "$ROUND_LABEL" ]; then
     check_status "Offline JaCoCo reporting"
     "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$ROUND_DIR" "$build_real" "$test_real" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
-    if [ "$COUNTER_ARM" = bridge4 ]; then
+    if [ -n "$COUNTER_ARM" ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" check >> "$LOG_FILE" 2>&1
         check_status 'Bridge4 archive check'
         log 'BRIDGE4 ARCHIVED D1'

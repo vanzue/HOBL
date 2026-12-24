@@ -137,7 +137,10 @@ def export(exe, env, trace, out, info, stream):
         index['template'] = doc.findtext('.//template-name')
         for i, name in enumerate(schemas(doc)):
             filename = f'{role}.counters.xml.gz' if i == 0 else f'{role}.{name}.xml.gz'
-            row = dict(schema=name, file=filename)
+            # A command-scoped instrument can add another table with the same schema.
+            # Export all matching nodes and preserve the TOC selectors, not just the first.
+            row = dict(schema=name, file=filename,
+                       selectors=[t.get('codes', '') for t in doc.iter('table') if t.get('schema') == name])
             entries.append(row)
             xpath = f'/trace-toc/run/data/table[@schema="{name}"]'
             with tempfile.TemporaryFile() as xml:
@@ -155,8 +158,14 @@ def export(exe, env, trace, out, info, stream):
         write(out / f'{role}-exports.json', index)
 
 
-def run_phase(out, phase, command):
+def run_phase(out, phase, command, switch=False):
     role = ROLES[phase]
+    package = None
+    if switch:
+        from petclinic_switch import checked_package
+        package = checked_package(out.parent)
+    elif (out.parent / 'switch-ready.json').exists():
+        raise RuntimeError('Bridge4 switch mode cannot fall back to plain Bridge4')
     require(command[:2] == ['/usr/bin/time', '-p'] and './mvnw' in command and '-o' in command[command.index('./mvnw'):]
             and command[-1] == ('package' if phase == 'build' else 'test'), 'unexpected command')
     require(not os.environ.get('H1_WATCH_DIR'), 'H1 must be disabled')
@@ -171,7 +180,8 @@ def run_phase(out, phase, command):
         info = dict(role=role)
         complete = False
         try:
-            pmc.capture(exe, env, tmp, trace, role, command, work, log, options=options, progress=info)
+            pmc.capture(exe, env, tmp, trace, role, command, work, log, options=options, progress=info,
+                        switch_package=package)
             complete = True
         finally:
             info['completed'] = complete
@@ -210,8 +220,11 @@ def main(out, phase, command):
     if phase == 'check' and not command:
         check(out)
         return
+    switch = phase.startswith('switch-')
+    if switch:
+        phase = phase[len('switch-'):]
     require(phase in ROLES and command, 'unknown phase')
-    run_phase(out, phase, command)
+    run_phase(out, phase, command, switch=switch)
 
 
 if __name__ == '__main__':
