@@ -13,7 +13,7 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
-    [ValidateSet('Base','BranchFetch')][string]$counterArm,
+    [ValidateSet('Base','BranchFetch','DataRefill')][string]$counterArm,
     [object]$foregroundMonitor
 )
 
@@ -23,8 +23,8 @@ if ($pairedPmu -and !($pairedRound -and $traceRun)) {
 if ($counterArm -and (!$pairedPmu -or $h1Anchor -or $threadPin -or $affinityMask -or
         $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS' -or
         ($counterArm -eq 'Base' -and $pairedRound -ne 1) -or
-        ($counterArm -eq 'BranchFetch' -and $pairedRound -ne 2))) {
-    throw ' ERROR - Expected D1 Base, D2 BranchFetch, no H1 or placement overrides'
+        ($counterArm -ne 'Base' -and $pairedRound -ne 2))) {
+    throw ' ERROR - Expected D1 Base, D2 BranchFetch or DataRefill, no H1 or placement overrides'
 }
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
@@ -132,6 +132,7 @@ function Confirm-PairedCounters([string]$Boundary) {
     if ($counterArm) {
         $expected = @('CycleCount(42)', 'InstructionRetired(33)')
         if ($counterArm -eq 'BranchFetch') { $expected += 'BranchMisprediction(41)', 'ICacheRefill(26)' }
+        if ($counterArm -eq 'DataRefill') { $expected += 'DCacheRefill(28)', 'L2DCacheRefill(64)' }
         $events = @([regex]::Matches($sessions, '(\w+)\(\d+\)') | ForEach-Object { $_.Value })
         if ([regex]::Matches($sessions, 'Logger Id').Count -ne 1 -or
                 $sessions -notmatch '(?m)^\s*Hook Ids\s*:\s*1316\s*$' -or
@@ -321,14 +322,15 @@ if ($threadPin) {
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
     $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
-    $profileFile = if ($counterArm -eq 'BranchFetch') { 'CpiBranchFetch.wprp' } else { 'petclinic_arm64_concurrency.wprp' }
+    $extended = $counterArm -in 'BranchFetch','DataRefill'
+    $profileFile = if ($extended) { "Cpi${counterArm}.wprp" } else { 'petclinic_arm64_concurrency.wprp' }
     $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileFile)).FullName
     $instance = "PetClinic-$traceRun"
     Invoke-PairedWpr @('-pmcsessions') 'pmc-before'
     if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-before.txt").Trim() -ne 'No PMC profile sources are being used.') {
         throw ' ERROR - Cannot establish exclusive PMC availability; no session cancelled'
     }
-    $profileName = if ($counterArm -eq 'BranchFetch') { 'CpiBranchFetch.Verbose' } elseif ($pairedPmu) { 'PairedPmu.Verbose' } else { 'Trace.Verbose' }
+    $profileName = if ($extended) { "Cpi${counterArm}.Verbose" } elseif ($pairedPmu) { 'PairedPmu.Verbose' } else { 'Trace.Verbose' }
     if ($counterArm) {
         Copy-Item -LiteralPath $profile -Destination "$pairedDir\profile.wprp"
         @("round=$label", "arm=$counterArm", "instance=$instance", "selector=$profileName") |

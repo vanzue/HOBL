@@ -11,7 +11,7 @@ class VolumePrepTests(unittest.TestCase):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
-                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0')
+                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -165,6 +165,37 @@ class VolumePrepTests(unittest.TestCase):
         kw = dict(workspace_drive='D', loops='2', arm4a='1', branchfetch_q0='1',
                   concurrency_trace='1', paired_pmu='1')
         return self._paired(**{**kw, **overrides})
+
+    def test_datarefill_qualifies_against_unchanged_base(self):
+        s = self._branchfetch(branchfetch_q0='0', datarefill_q0='1')
+        s.setUp()
+        uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+        self.assertTrue({'CpiDataRefill.wprp', 'petclinic_arm64_concurrency.wprp', 'PetClinicEvidence.java'} <= uploaded)
+        self.assertFalse({'CpiBranchFetch.wprp', 'H1Watch.java', 'PetClinicPinAgent.java'} & uploaded)
+        s._call = Mock(side_effect=['COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=1',
+                                    'COUNTERS COMPLETE D2 DataRefill\nFOREGROUND VALID loop=2'])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        for call, arm in zip(s._call.call_args_list, ['Base', 'DataRefill']):
+            self.assertIn(f'-pairedPmu 1 -counterArm {arm} ', call.args[0][1])
+
+    def test_datarefill_rejects_other_event_sets_and_bad_counts(self):
+        for kw in [dict(branchfetch_q0='1'), dict(datarefill_q0='2'), dict(loops='1'), dict(workspace_drive='E'),
+                   dict(arm4a='0'), dict(paired_pmu='0'), dict(recover_22440='1'), dict(h1='stateq'), dict(attempts='2')]:
+            s = self._branchfetch(**{**dict(branchfetch_q0='0', datarefill_q0='1'), **kw})
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+
+    def test_datarefill_rejects_stale_branchfetch_without_retry(self):
+        s = self._branchfetch(branchfetch_q0='0', datarefill_q0='1')
+        s.setUp()
+        s._call = Mock(side_effect=['COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=1',
+                                    'COUNTERS COMPLETE D2 BranchFetch\nFOREGROUND VALID loop=2'])
+        with self.assertRaises(RuntimeError):
+            s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        s._copy_data_from_remote.assert_called_once_with(s.result_dir)
 
     def test_branchfetch_runs_two_independent_diagnostics(self):
         s = self._branchfetch()

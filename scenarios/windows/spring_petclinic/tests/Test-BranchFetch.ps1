@@ -32,7 +32,10 @@ if ($cmd -eq '-pmcsessions') {
         'Logger Id : 5'
         'Profile Sources : CycleCount(42)'
         'InstructionRetired(33)'
-        if ($counterArm -eq 'BranchFetch') {
+        if ($counterArm -eq 'DataRefill' -and $fault -ne 'wrongset') {
+            'L2DCacheRefill(64)'
+            if ($fault -eq 'id') { 'DCacheRefill(29)' } elseif ($fault -ne 'missing') { 'DCacheRefill(28)' }
+        } elseif ($counterArm -eq 'BranchFetch' -or $fault -eq 'wrongset') {
             'ICacheRefill(26)'
             if ($fault -eq 'id') { 'BranchMisprediction(43)' } elseif ($fault -ne 'missing') { 'BranchMisprediction(41)' }
         }
@@ -52,26 +55,32 @@ exit 0
 function Write-RunPhaseMarker([string]$name) { $phaseLog.Add($name) }
 $traceRun="1-$([guid]::NewGuid())";$pairedPmu=1;$origJavaToolOptions=$env:JAVA_TOOL_OPTIONS
 try {
-    foreach ($counterArm in 'Base','BranchFetch') {
+    foreach ($counterArm in 'Base','BranchFetch','DataRefill') {
         $pairedRound=if ($counterArm -eq 'Base') {1} else {2};$label="D$pairedRound"
         $faults=@('ok','busy','extra','drift','start','leftover')
-        if ($counterArm -eq 'BranchFetch') {$faults+=@('id','missing')}
+        if ($counterArm -ne 'Base') {$faults+=@('id','missing')}
+        if ($counterArm -eq 'DataRefill') {$faults+='wrongset'}
         foreach ($fault in $faults) {
-            $pairedDir=(New-Item -ItemType Directory -Path "$root\$label-$fault").FullName
+            $pairedDir=(New-Item -ItemType Directory -Path "$root\$label-$counterArm-$fault").FullName
             $phaseLog=[Collections.Generic.List[string]]::new();$failure=''
             try { & $run } catch { $failure=$_.Exception.Message }
             if (($fault -eq 'ok') -ne (!$failure)) {throw "Unexpected $label $fault : $failure"}
-            $pattern = @{busy='exclusive PMC'; extra='Invalid .* counter'; drift='session changed'; start='WPR wpr-start failed'; leftover='after named stop'; id='Invalid .* counter'; missing='Invalid .* counter'}
+            $pattern = @{busy='exclusive PMC'; extra='Invalid .* counter'; drift='session changed'; start='WPR wpr-start failed'; leftover='after named stop'; id='Invalid .* counter'; missing='Invalid .* counter'; wrongset='Invalid .* counter'}
             if ($fault -ne 'ok' -and $failure -notmatch $pattern[$fault]) {throw "Wrong failure $fault : $failure"}
             $calls=@(Get-Content "$pairedDir\calls");$stops=@($calls|Where-Object {$_ -eq '-stop'}).Count
             if ($stops -ne [int]($fault -notin 'busy','start')) {throw "Wrong cleanup for $fault"}
             if ($fault -eq 'busy' -and $calls.Count -ne 1) {throw 'Recorder started on busy system'}
             if ($fault -eq 'ok') {
                 if ($calls -join ',' -ne '-pmcsessions,-pmcsources,-start,-pmcsessions,-pmcsessions,-pmcsessions,-stop,-pmcsessions') {throw 'Wrong lifecycle'}
-                $selector=if ($pairedRound -eq 1) {'PairedPmu.Verbose'}else{'CpiBranchFetch.Verbose'}
+                $selector=if ($pairedRound -eq 1) {'PairedPmu.Verbose'}else{"Cpi${counterArm}.Verbose"}
+                if ($pairedRound -eq 2) {
+                    $xml=[xml](Get-Content -Raw "$pairedDir\profile.wprp")
+                    $expected=if ($counterArm -eq 'DataRefill') {'DCacheRefill,L2DCacheRefill'} else {'BranchMisprediction,ICacheRefill'}
+                    if (($xml.WindowsPerformanceRecorder.Profiles.HardwareCounter.Counters.Counter.Value -join ',') -cne "InstructionRetired,CycleCount,$expected") { throw 'Wrong event set' }
+                }
                 if (!(Get-Content "$pairedDir\wpr-commands.txt" -Raw).Contains("!$selector ")) {throw 'Wrong profile'}
             }
-            "PASS $label $fault"
+            "PASS $label $counterArm $fault"
         }
     }
 } finally {

@@ -13,7 +13,7 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
-    [ValidateSet('Base','BranchFetch')][string]$counterArm,
+    [ValidateSet('Base','BranchFetch','DataRefill')][string]$counterArm,
     [guid]$runId
 )
 
