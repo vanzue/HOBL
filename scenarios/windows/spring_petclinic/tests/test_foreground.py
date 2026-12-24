@@ -81,6 +81,24 @@ class ForegroundTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scenario('0', drive='devdrive', verify='1', change='wrapper', loops='5')
 
+    def test_combined_has_one_warmup_and_six_balanced_triplets(self):
+        from itertools import permutations
+        obj = scenario('1', drive='devdrive', verify='1', change='combined', loops='7')
+        self.assertTrue({'CheckRealPath.java', 'PetClinicCacheHit.cmd', 'PetClinicPair.ps1'} <=
+                        {Path(c.args[0]).name for c in obj._upload.call_args_list})
+        order = 'ABC' + 'ABCBCACABCBAACBBAC'
+        self.assertEqual({order[i:i+3] for i in range(3, len(order), 3)},
+                         {''.join(p) for p in permutations('ABC')})
+        obj._call.side_effect = [f'CASES VALID S{i}\nFOREGROUND VALID loop={i}\nPAIR VALID combined {i} {arm}'
+                                 for i, arm in enumerate(order, 1)]
+        obj.runTest()
+        self.assertEqual(obj._call.call_count, 22)  # includes the drive query
+        for i, arm in enumerate(order, 1):
+            self.assertIn(f'-loop {i} -evidenceLoop {i} -experiment combined -arm {arm} ',
+                          obj._call.call_args_list[i].args[0][1])
+        with self.assertRaises(ValueError):
+            scenario('1', drive='devdrive', verify='1', change='combined', loops='5')
+
     def test_default_launch(self):
         obj = scenario('0')
         obj.runTest()

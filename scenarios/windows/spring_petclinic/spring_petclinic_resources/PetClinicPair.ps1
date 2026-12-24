@@ -92,17 +92,26 @@ function New-PathPair([string]$Output, [string]$Repository) {
 
 function Initialize-Pair([string]$Mode,[string]$Arm,[int]$Loop,[string]$Repository,[string]$Data) {
     $ErrorActionPreference = 'Stop'
-    if ($Mode -notin 'wrapper','realpath' -or $Loop -notin 1..10 -or [string]'ABABBAABBA'[$Loop-1] -cne $Arm) { throw ' ERROR - Wrong arm order' }
+    $order = 'ABABBAABBA'; $width = 2
+    if ($Mode -eq 'combined') {
+        $order = 'ABC' + 'ABC' + 'BCA' + 'CAB' + 'CBA' + 'ACB' + 'BAC'; $width = 3
+    }
+    if ($Mode -notin 'wrapper','realpath','combined' -or $Loop -lt 1 -or $Loop -gt $order.Length -or [string]$order[$Loop-1] -cne $Arm) { throw ' ERROR - Wrong arm order' }
     if ($env:MAVEN_OPTS -or $env:MVNW_REPOURL -or $env:MVNW_VERBOSE -or $env:JDK_JAVA_OPTIONS -or $env:_JAVA_OPTIONS) { throw ' ERROR - Unexpected Maven/JDK options' }
     $checkout = (Get-Location).Path
     Assert-PinnedText "$checkout\mvnw.cmd" 'BDDEECD8B479696FB18394C3347CF6CD97AE87A2272D5CD20BEB4CABE85F65FE'
     Assert-PinnedText "$checkout\.mvn\wrapper\maven-wrapper.properties" '5253B98E621741C98D3F73647973DCC44B22511C96AF73971CE6D88F12FB84C7'
     $mvn = "$env:MAVEN_USER_HOME\wrapper\dists\apache-maven-3.10.2\029671b4cede4cdd1ecdf50317a87c5a891b68e78ab1d012b4086b815835387d\bin\mvn.cmd"
     if (!(Test-Path -LiteralPath $mvn -PathType Leaf)) { throw ' ERROR - No pinned Maven cache hit' }
-    $run = [ordered]@{mode=$Mode; arm=$Arm; loop=$Loop; pair=[int][Math]::Floor(($Loop-1)/2); launcher='.\mvnw.cmd'; mvn=(Get-FileHash -LiteralPath $mvn).Hash}
-    if ($Mode -eq 'wrapper') {
-        if ($Arm -eq 'B') { $run.launcher = "$PSScriptRoot\PetClinicCacheHit.cmd" }
-    } else {
+    $run = [ordered]@{mode=$Mode; arm=$Arm; loop=$Loop; pair=[int][Math]::Floor(($Loop-1)/$width); launcher='.\mvnw.cmd'; mvn=(Get-FileHash -LiteralPath $mvn).Hash}
+    if ($Mode -eq 'combined' -or ($Mode -eq 'wrapper' -and $Arm -eq 'B')) {
+        $run.launcher = "$PSScriptRoot\PetClinicCacheHit.cmd"
+    }
+    if ($Mode -in 'realpath','combined') {
+        # Use exactly 22501's two modules. With Fast Wrapper in all three arms,
+        # A=unmodified runtime, B=stock walk module, C=handle lookup module.
+        $variant = if ($Mode -eq 'combined') { @{A='none'; B='A'; C='B'}[$Arm] } else { $Arm }
+        $run['pathArm'] = $variant
         $out = "$Data\path-modules"
         if ($out -match '\s') { throw ' ERROR - Expected a simple lab path' }
         if ($Loop -eq 1) {
@@ -110,9 +119,11 @@ function Initialize-Pair([string]$Mode,[string]$Arm,[int]$Loop,[string]$Reposito
             New-PathPair $out $Repository
         }
         $run['preflight'] = (Get-Content -LiteralPath "$out\checked.txt" -Raw).Trim()
-        $run['module'] = (Get-FileHash -LiteralPath "$out\$Arm\sun\nio\fs\WindowsLinkSupport.class").Hash
-        # Only Maven receives these options, never Surefire or the post-run verifier.
-        $env:MAVEN_OPTS = "-Xshare:off --patch-module=java.base=$out\$Arm"
+        if ($variant -ne 'none') {
+            $run['module'] = (Get-FileHash -LiteralPath "$out\$variant\sun\nio\fs\WindowsLinkSupport.class").Hash
+            # Only Maven receives these options, never Surefire or the post-run verifier.
+            $env:MAVEN_OPTS = "-Xshare:off --patch-module=java.base=$out\$variant"
+        }
     }
     return $run
 }
@@ -123,13 +134,13 @@ function Save-Pair($Run,[string]$BuildLog,[string]$TestLog,[string]$Destination)
         $file = if ($phase -eq 'package') { $BuildLog } else { $TestLog }
         $body = [IO.File]::ReadAllText($file) -replace '\x1b\[[0-9;]*m',''
         $hit = $body.Contains('PETCLINIC WRAPPER CACHE HIT 3.10.2')
-        if ($hit -ne ($Run.mode -eq 'wrapper' -and $Run.arm -eq 'B')) { throw " ERROR - Unexpected launcher for $phase" }
+        if ($hit -ne ($Run.mode -eq 'combined' -or ($Run.mode -eq 'wrapper' -and $Run.arm -eq 'B'))) { throw " ERROR - Unexpected launcher for $phase" }
         $count = [regex]::Matches($body,'PETCLINIC REALPATH arm=([AB]) stock=(\d+) fast=(\d+)')
-        if ($count.Count -ne [int]($Run.mode -eq 'realpath')) { throw " ERROR - Wrong path probe count for $phase ($($count.Count))" }
+        if ($count.Count -ne [int]($Run.pathArm -in 'A','B')) { throw " ERROR - Wrong path probe count for $phase ($($count.Count))" }
         $phaseResult = [ordered]@{cacheHit=$hit}
         if ($count.Count) {
             $fields = $count[0].Groups
-            if ($fields[1].Value -ne $Run.arm) { throw ' ERROR - Wrong path arm' }
+            if ($fields[1].Value -ne $Run.pathArm) { throw ' ERROR - Wrong path arm' }
             $phaseResult['stock'] = [long]$fields[2].Value
             $phaseResult['fast'] = [long]$fields[3].Value
         }

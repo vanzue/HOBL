@@ -22,7 +22,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     # Set default parameters
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'verify_cases', '0')
-    Params.setDefault(module, 'paired_change', 'off', desc='Lab only: off, wrapper, or realpath; loops per arm.')
+    Params.setDefault(module, 'paired_change', 'off', desc='Lab only: off, wrapper, realpath or combined; loops per arm.')
     Params.setDefault(module, 'workload_drive', '', desc='Use devdrive to stage the pinned workload on a trusted ReFS volume.')
     Params.setDefault(module, 'foreground', '0', desc='Verify a visible foreground console for each Maven run.')
 
@@ -43,11 +43,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
         selection = Params.get(self.module, 'workload_drive').strip().lower()
         self.drive_arg = ''
         self.paired_change = Params.get(self.module, 'paired_change').strip().lower()
-        if self.paired_change not in ('off', 'wrapper', 'realpath'):
-            raise ValueError('Choose exactly one paired_change: off, wrapper or realpath')
+        if self.paired_change not in ('off', 'wrapper', 'realpath', 'combined'):
+            raise ValueError('Choose exactly one paired_change: off, wrapper, realpath or combined')
+        count = 7 if self.paired_change == 'combined' else 5
         if self.paired_change != 'off' and not (self.foreground and self.verify_cases and
-                                                 selection == 'devdrive' and int(self.loops) == 5):
-            raise ValueError('Paired runs require foreground, verify_cases, devdrive and five runs per arm')
+                                                 selection == 'devdrive' and int(self.loops) == count):
+            raise ValueError(f'Paired runs require foreground, verify_cases, devdrive and {count} runs per arm')
         if selection:
             if selection != 'devdrive':
                 raise ValueError('This experiment accepts only workload_drive=devdrive')
@@ -58,7 +59,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 files += ['spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
             if self.paired_change != 'off':
                 files.append('PetClinicPair.ps1')
-                files.append('PetClinicCacheHit.cmd' if self.paired_change == 'wrapper' else 'CheckRealPath.java')
+                if self.paired_change in ('wrapper', 'combined'):
+                    files.append('PetClinicCacheHit.cmd')
+                if self.paired_change in ('realpath', 'combined'):
+                    files.append('CheckRealPath.java')
             for name in files:
                 self._upload(os.path.join(source, name), self.target, check_modified=False)
             helper = f'{self.target}\\spring_petclinic_workload.ps1'
@@ -113,7 +117,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
         start_time = datetime.now().astimezone().isoformat()
         # One warm-up per arm, then four balanced pairs: AB, BA, AB, BA.
         paired = self.paired_change != 'off'
+        width = 2
         arms = 'AB' + 'ABBA' * 2 if paired else '-' * int(self.loops)
+        if self.paired_change == 'combined':
+            # Warm up each arm once, then balance positions and order across all six permutations.
+            width = 3
+            arms = 'ABC' + ''.join(('ABC', 'BCA', 'CAB', 'CBA', 'ACB', 'BAC'))
         for loop, arm in enumerate(arms, 1):
             logging.info(f"Running loop {loop}")
             cmd = f"{self.target}\\{self.module}_run.ps1"
@@ -122,7 +131,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             if self.verify_cases:
                 cmd += f' -evidenceLoop {loop}'
             if paired:
-                pair = (loop - 1) // 2
+                pair = (loop - 1) // width
                 logging.info('PetClinic %s pair=%d arm=%s', self.paired_change, pair, arm)
                 cmd += f' -experiment {self.paired_change} -arm {arm}'
             output = self._call(['pwsh', f'{cmd} -startTime {start_time}{self.drive_arg}'], fail_on_exception=False)

@@ -6,8 +6,8 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [int]$evidenceLoop = 0,
     [string]$WorkloadDrive = '',
-    [ValidateSet('off','wrapper','realpath')][string]$experiment = 'off',
-    [ValidateSet('A','B')][string]$arm,
+    [ValidateSet('off','wrapper','realpath','combined')][string]$experiment = 'off',
+    [ValidateSet('A','B','C')][string]$arm,
     [object]$foregroundMonitor
 )
 
