@@ -87,5 +87,36 @@ if ($Stage) {
         }
         [IO.Directory]::Move($tempRoot,$root)
     }
+    # Untimed first use of each java.exe, before the PPM and foreground callbacks.
+    # Keep the original warm-ups, scoring, console monitor and all rejection rules intact.
+    $repo = $paths.Repository
+    $checkout = $paths.Checkout
+    $rev = git -C $checkout rev-parse HEAD
+    if ($LASTEXITCODE -or $rev -ne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Wrong prime checkout' }
+    $changes = git -C $checkout status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -or $changes) { throw ' ERROR - Modified prime checkout' }
+    if ($env:MAVEN_OPTS -or $env:JDK_JAVA_OPTIONS -or $env:_JAVA_OPTIONS -or
+        $env:JAVA_TOOL_OPTIONS -match '(?i)Xshare:|patch-module|SharedArchiveFile|petclinic.lab.repository') {
+        throw ' ERROR - Inherited prime JVM override'
+    }
+    $env:JAVA_TOOL_OPTIONS += " -Xshare:on -Dpetclinic.lab.repository=$repo"
+    $basePath = $env:Path
+    $primeDir = Join-Path (Split-Path -Qualifier $PSScriptRoot) 'hobl_data\cds25-prime'
+    $null = New-Item -ItemType Directory -Path $primeDir
+    $launcher = Join-Path $PSScriptRoot 'PetClinicCacheHit.cmd'
+    Set-Location -LiteralPath $checkout
+    foreach ($key in 'R','A','B') {
+        $env:JAVA_HOME = if ($key -eq 'R') { $paths.Runtime } else { "$root\$key" }
+        $env:Path = "$env:JAVA_HOME\bin;$basePath"
+        $logPath = Join-Path $primeDir "$key.log"
+        & $launcher -o "-Dmaven.repo.local=$repo" clean test *> $logPath
+        if ($LASTEXITCODE) { throw " ERROR - Offline startup failed for $key" }
+        $body = [IO.File]::ReadAllText($logPath) -replace '\x1b\[[0-9;]*m',''
+        if (!$body.Contains('PETCLINIC WRAPPER CACHE HIT 3.10.2') -or !$body.Contains('BUILD SUCCESS') -or
+            !$body.Contains('Tests run: 83, Failures: 0, Errors: 0, Skipped: 4') -or !$body.Contains('Tomcat started on port')) {
+            throw " ERROR - Incomplete offline startup for $key"
+        }
+        Write-Host "CDS PRIME VALID $key"
+    }
     Write-Host 'CDS IMAGES READY'
 }
