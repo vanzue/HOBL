@@ -22,6 +22,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'loops', '5')
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
+    Params.setDefault(module, 'pmu_inventory', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -36,6 +37,21 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         self.paired_ac = paired == '1'
         self.concurrency_trace = trace == '1'
         self.mode = Params.get(self.module, 'h1')
+        inventory = Params.get(self.module, 'pmu_inventory')
+        if inventory not in ('0', '1'):
+            raise ValueError('pmu_inventory must be 0/1')
+        self.pmu_inventory = inventory == '1'
+        if self.pmu_inventory:
+            if (self.platform.lower() != 'macos' or self.loops != '1' or self.paired_ac or self.concurrency_trace
+                    or self.mode != 'off' or Params.get('global', 'iterations') != '1'
+                    or Params.get('global', 'attempts') != '1' or Params.get('global', 'config_check') != '0'
+                    or set(Params.get('global', 'tools').split()) - {'run_report'}
+                    or Params.getCalculated('trace_providers')):
+                raise ValueError('PMU inventory requires one non-recording run with no workload or device tools')
+            # Do not refresh the scenario directory or execute the application prep script.
+            script = os.path.join('scenarios', 'macos', self.module, self.resources, 'pmu_inventory.py')
+            self._upload(script, self.dut_exec_path, check_modified=False)
+            return super().setUp()
         self.h1 = {'stateq':'qualify', 'states':'score'}.get(self.mode, self.mode)
         if self.h1 != 'off' and (self.h1 not in ('qualify','score') or not self.paired_ac or
                                 not self.concurrency_trace or self.loops != ('1' if self.h1 == 'qualify' else '5')):
@@ -87,6 +103,12 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
 
     def runTest(self):
+        if self.pmu_inventory:
+            output = self._call(['/usr/bin/python3', f'-B "{self.dut_exec_path}/pmu_inventory.py"'],
+                                timeout=720, expected_exit_code='0')
+            if not isinstance(output, str) or 'PMU INVENTORY COMPLETE' not in output.splitlines():
+                raise RuntimeError('Missing Mac PMU inventory receipt')
+            return
         if self.h1 != 'off':
             try:
                 out = self._call(['/usr/bin/python3', f'"{self.target}/h1_mac.py" {self.mode}'],

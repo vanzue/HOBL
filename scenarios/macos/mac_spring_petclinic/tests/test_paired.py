@@ -18,6 +18,7 @@ spec.loader.exec_module(counters)
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
+                      pmu_inventory='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -33,6 +34,33 @@ class PairedMacTests(unittest.TestCase):
         s._upload = Mock()
         s._call = Mock()
         return s
+
+    def test_pmu_inventory_skips_prep_and_never_starts_workload(self):
+        s = self.scenario(pmu_inventory='1', config_check='0', paired_ac='0', loops='1', tools='run_report')
+        s.setUp()
+        s.checkPrepStatus.assert_not_called()
+        s._upload.assert_called_once()
+        self.assertEqual(PureWindowsPath(s._upload.call_args.args[0]).name, 'pmu_inventory.py')
+        self.assertEqual(s._upload.call_args.args[1], s.dut_exec_path)
+        s._call.return_value = 'PMU INVENTORY COMPLETE'
+        s.runTest()
+        s._call.assert_called_once_with(['/usr/bin/python3', '-B "bin/pmu_inventory.py"'],
+                                        timeout=720, expected_exit_code='0')
+        s._call.return_value = 'missing'
+        with self.assertRaises(RuntimeError):
+            s.runTest()
+
+    def test_pmu_inventory_rejects_contamination_before_upload(self):
+        options=dict(pmu_inventory='1', config_check='0', paired_ac='0', loops='1', tools='run_report')
+        for patch_args in [dict(pmu_inventory='bad'), dict(h1='stateq'), dict(loops='2'), dict(iterations='2'),
+                           dict(attempts='2'), dict(paired_ac='1'), dict(concurrency_trace='1'), dict(config_check='1'),
+                           dict(platform='windows'), dict(tools='run_report display_brightness'), dict(tools='audio_volume')]:
+            s=self.scenario(**{**options, **patch_args})
+            with self.subTest(patch_args=patch_args), self.assertRaises(ValueError):
+                s.setUp()
+            s.checkPrepStatus.assert_not_called()
+            s._upload.assert_not_called()
+            s._call.assert_not_called()
 
     def test_cached_prep_only_refreshes_files_and_profiles_d1(self):
         for trace, labels in (('0', ['S1', 'S2', 'S3', 'S4', 'S5']), ('1', ['D1']), ('1', ['S1', 'D1'])):
