@@ -13,10 +13,14 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
+    [ValidateSet('Base','BranchFetch')][string]$counterArm,
     [guid]$runId
 )
 
 $ErrorActionPreference = 'Stop'
+if ($counterArm -and ($h1 -or !$pairedAC -or !$concurrencyTrace -or !$pairedPmu -or $threadPin -or $affinityMask)) {
+    throw ' ERROR - Counter qualification requires a standalone paired diagnostic'
+}
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 $data = "$scriptDrive\hobl_data"
 if (!(Test-Path -LiteralPath $data -PathType Container)) { throw " ERROR - Missing $data" }

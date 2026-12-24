@@ -13,11 +13,18 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
+    [ValidateSet('Base','BranchFetch')][string]$counterArm,
     [object]$foregroundMonitor
 )
 
 if ($pairedPmu -and !($pairedRound -and $traceRun)) {
     throw ' ERROR - pairedPmu requires a paired diagnostic round'
+}
+if ($counterArm -and (!$pairedPmu -or $h1Anchor -or $threadPin -or $affinityMask -or
+        $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS' -or
+        ($counterArm -eq 'Base' -and $pairedRound -ne 1) -or
+        ($counterArm -eq 'BranchFetch' -and $pairedRound -ne 2))) {
+    throw ' ERROR - Expected D1 Base, D2 BranchFetch, no H1 or placement overrides'
 }
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
@@ -84,7 +91,7 @@ if ($pairedRound) {
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
         if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
     }
-    $label = if ($traceRun) { 'D1' } else { "S$pairedRound" }
+    $label = if ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
     $pairedDir = Join-Path "$scriptDrive\hobl_data" "paired-$label"
     New-Item -ItemType Directory -Path $pairedDir | Out-Null
 }
@@ -121,6 +128,20 @@ function Confirm-PairedCounters([string]$Boundary) {
     $sessions = Get-Content -LiteralPath "$pairedDir\pmc-$Boundary.txt" -Raw
     if ($sessions -notmatch 'InstructionRetired' -or $sessions -notmatch 'CycleCount') {
         throw " ERROR - Missing ARM64 counter session at $Boundary"
+    }
+    if ($counterArm) {
+        $expected = @('CycleCount(42)', 'InstructionRetired(33)')
+        if ($counterArm -eq 'BranchFetch') { $expected += 'BranchMisprediction(41)', 'ICacheRefill(26)' }
+        $events = @([regex]::Matches($sessions, '(\w+)\(\d+\)') | ForEach-Object { $_.Value })
+        if ([regex]::Matches($sessions, 'Logger Id').Count -ne 1 -or
+                $sessions -notmatch '(?m)^\s*Hook Ids\s*:\s*1316\s*$' -or
+                (($events | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
+            throw " ERROR - Invalid $counterArm counter session at $Boundary"
+        }
+        if ($Boundary -ne 'start' -and $sessions -cne (Get-Content -Raw -LiteralPath "$pairedDir\pmc-start.txt")) {
+            throw " ERROR - $counterArm counter session changed at $Boundary"
+        }
+        return
     }
     if ($pairedPmu) {
         $names = [regex]::Matches($sessions, '(\w+)\(\d+\)') | ForEach-Object { $_.Groups[1].Value }
@@ -300,13 +321,19 @@ if ($threadPin) {
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
     $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
-    $profile = (Get-Item -LiteralPath "$PSScriptRoot\petclinic_arm64_concurrency.wprp").FullName
+    $profileFile = if ($counterArm -eq 'BranchFetch') { 'CpiBranchFetch.wprp' } else { 'petclinic_arm64_concurrency.wprp' }
+    $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileFile)).FullName
     $instance = "PetClinic-$traceRun"
     Invoke-PairedWpr @('-pmcsessions') 'pmc-before'
     if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-before.txt").Trim() -ne 'No PMC profile sources are being used.') {
         throw ' ERROR - Cannot establish exclusive PMC availability; no session cancelled'
     }
-    $profileName = if ($pairedPmu) { 'PairedPmu.Verbose' } else { 'Trace.Verbose' }
+    $profileName = if ($counterArm -eq 'BranchFetch') { 'CpiBranchFetch.Verbose' } elseif ($pairedPmu) { 'PairedPmu.Verbose' } else { 'Trace.Verbose' }
+    if ($counterArm) {
+        Copy-Item -LiteralPath $profile -Destination "$pairedDir\profile.wprp"
+        @("round=$label", "arm=$counterArm", "instance=$instance", "selector=$profileName") |
+            Set-Content -LiteralPath "$pairedDir\counter-arm.txt" -Encoding utf8
+    }
     if ($pairedPmu) { Invoke-PairedWpr @('-pmcsources') 'pmc-sources' }
     Invoke-PairedWpr @('-start', "${profile}!$profileName", '-filemode', '-instancename', $instance) 'wpr-start'
 }
@@ -403,6 +430,8 @@ try {
     $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
     "-- spring_petclinic build completed in ${buildTime}s" | log
     Write-RunPhaseMarker "phase.run_build.end"
+    # The test-parent envelope also surrounds the entire Surefire JVM. No agent in either process.
+    if ($counterArm) { Confirm-PairedCounters 'between' }
 
     if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
     if ($traceRun) { Set-PhaseRecording 'test' }
@@ -438,7 +467,14 @@ try {
     if ($traceRun -or $threadPin) { $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions }
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
+        if ($counterArm) { $phaseLog | Set-Content -LiteralPath "$pairedDir\phases.csv" -Encoding utf8 -ErrorAction Continue }
         Invoke-PairedWpr @('-stop', $etl, '-compress', '-instancename', $instance) 'wpr-stop'
+        if ($counterArm) {
+            Invoke-PairedWpr @('-pmcsessions') 'pmc-after'
+            if ((Get-Content -Raw -LiteralPath "$pairedDir\pmc-after.txt").Trim() -ne 'No PMC profile sources are being used.') {
+                throw ' ERROR - PMC session after named stop; not stopping any other session'
+            }
+        }
         if (!(Get-Item -LiteralPath $etl).Length) { throw " ERROR - Empty ETL: $etl" }
     }
 }
@@ -538,5 +574,6 @@ Add-Content -Path $timeTraceFile -Value $traceContent -Encoding UTF8
 
 Write-RunPhaseMarker "phase.run_results.end"
 if ($traceRun) { $phaseLog | Set-Content -LiteralPath "$traceDir\phases.csv" -Encoding utf8 }
+if ($counterArm) { Write-Host "COUNTERS COMPLETE $label $counterArm" }
 
 Exit 0

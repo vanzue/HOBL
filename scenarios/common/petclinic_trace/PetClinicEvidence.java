@@ -155,7 +155,7 @@ public class PetClinicEvidence {
         var coverage = parser.parse(dir.resolve("jacoco.xml").toFile());
         require(xpath.evaluateExpression("/report/package/class and /report/counter[@type='LINE' and @covered>0]"
                 + " and /report/counter[@type='BRANCH' and @covered>0]", coverage, Boolean.class), "Empty application coverage");
-        if (dir.getFileName().toString().equals("paired-D1")) recordings(dir);
+        if (Set.of("paired-D1", "paired-D2").contains(dir.getFileName().toString())) recordings(dir);
         write(dir.resolve("workload.txt"), List.of("revision=" + revision, "runtime=" + System.getProperty("java.runtime.version"),
                 "vendor=" + System.getProperty("java.vendor"), "architecture=" + System.getProperty("os.arch"),
                 "java_home=" + System.getProperty("java.home"), "cases=" + cases.size(), "skipped=" + skipped));

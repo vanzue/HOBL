@@ -11,7 +11,7 @@ class VolumePrepTests(unittest.TestCase):
         fw = SimpleNamespace(Scenario=type('Scenario', (), {'setUp': lambda self: None}))
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
-                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0')
+                      trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -160,6 +160,48 @@ class VolumePrepTests(unittest.TestCase):
         self.assertNotIn('-concurrencyTrace', warm)
         self.assertNotIn('-pairedPmu', warm)
         self.assertIn('-concurrencyTrace 1 -pairedPmu 1', measured)
+
+    def _branchfetch(self, **overrides):
+        kw = dict(workspace_drive='D', loops='2', arm4a='1', branchfetch_q0='1',
+                  concurrency_trace='1', paired_pmu='1')
+        return self._paired(**{**kw, **overrides})
+
+    def test_branchfetch_runs_two_independent_diagnostics(self):
+        s = self._branchfetch()
+        s.setUp()
+        uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+        self.assertTrue({'CpiBranchFetch.wprp', 'petclinic_arm64_concurrency.wprp', 'PetClinicEvidence.java',
+                         'concurrency.jfc', 'spring_petclinic_volume.ps1'} <= uploaded)
+        self.assertFalse({'H1Watch.java', 'H1Replay.java', 'PetClinicPinAgent.java'} & uploaded)
+        arms = [(1, 'Base'), (2, 'BranchFetch')]
+        s._call = Mock(side_effect=[f'COUNTERS COMPLETE D{i} {arm}\nFOREGROUND VALID loop={i}' for i, arm in arms])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        for call, (i, arm) in zip(s._call.call_args_list, arms):
+            cmd = call.args[0][1]
+            self.assertIn(f'-loop {i} -pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm} ', cmd)
+            self.assertIn('-workspaceDrive D', cmd)
+        self.assertEqual(self.providers['trace_providers'], '')
+
+    def test_branchfetch_rejects_contamination_before_prep(self):
+        for change in [dict(loops='1'), dict(paired_pmu='0'), dict(workspace_drive='E'), dict(arm4a='0'),
+                       dict(recover_22440='1'), dict(thread_pin='19:0x7FFFF'), dict(affinity_mask='0xF8000'),
+                       dict(h1='qualify'), dict(attempts='2'), dict(branchfetch_q0='2'), dict(foreground='0')]:
+            s = self._branchfetch(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+
+    def test_branchfetch_never_retries_and_preserves_failure(self):
+        for outputs in [['FOREGROUND VALID loop=1'], ['COUNTERS COMPLETE D1 Base'],
+                        ['COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=1', 'COUNTERS COMPLETE D1 Base\nFOREGROUND VALID loop=2']]:
+            s = self._branchfetch()
+            s.setUp()
+            s._call = Mock(side_effect=outputs)
+            with self.assertRaises(RuntimeError):
+                s.runTest()
+            self.assertEqual(s._call.call_count, len(outputs))
+            s._copy_data_from_remote.assert_called_once_with(s.result_dir)
 
     def test_arm4a_keeps_scoring_and_pmu_separate_and_unpinned(self):
         for trace, count in [('0', 5), ('1', 2)]:

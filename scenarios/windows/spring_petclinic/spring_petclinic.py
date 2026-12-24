@@ -24,6 +24,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
     Params.setDefault(module, 'paired_pmu', '0')
+    Params.setDefault(module, 'branchfetch_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -97,6 +98,14 @@ class SpringPetClinic(core.app_scenario.Scenario):
         arm4a = Params.get(ppm, 'arm4a')
         if arm4a not in (None, '', '0', '1'):
             raise ValueError('arm4a must be 0 or 1')
+        branchfetch = Params.get(self.module, 'branchfetch_q0')
+        if branchfetch not in ('0', '1'):
+            raise ValueError('branchfetch_q0 must be 0 or 1')
+        self.branchfetch = branchfetch == '1'
+        if self.branchfetch and (self.h1 != 'off' or arm4a != '1' or not self.paired_pmu or self.loops != '2'
+                                 or drive.rstrip(':').upper() != 'D' or thread_pin or affinity_mask
+                                 or Params.get(ppm, 'recover_22440') != '0'):
+            raise ValueError('branchfetch_q0 requires two unpinned Arm 4a diagnostic rounds on D:, no H1 or repair')
         if self.h1 != 'off':
             if (arm4a != '1' or not self.paired_pmu or thread_pin or affinity_mask or
                     self.loops != ('1' if self.h1 == 'qualify' else '5') or
@@ -202,6 +211,10 @@ class SpringPetClinic(core.app_scenario.Scenario):
             self._upload(r'scenarios\common\petclinic_trace\PetClinicEvidence.java', self.target, check_modified=False)
             if self.concurrency_trace:
                 self._upload(r'providers\petclinic_arm64_concurrency.wprp', self.target, check_modified=False)
+            if self.branchfetch:
+                self._upload(r'providers\CpiBranchFetch.wprp', self.target, check_modified=False)
+                self._upload(fr'scenarios\windows\{self.module}\{self.resources}\spring_petclinic_volume.ps1',
+                             self.target, check_modified=False)
             # The diagnostic runner owns one named WPR session, not HOBL's whole-plan collector.
             return super().setUp()
 
@@ -226,6 +239,24 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, expected_exit_code="0", timeout=900)
             return
         start_time = datetime.now().astimezone().isoformat()
+        if self.branchfetch:
+            try:
+                for loop, arm in enumerate(('Base', 'BranchFetch'), 1):
+                    logging.info('BranchFetch Q0 diagnostic D%d: %s', loop, arm)
+                    cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
+                           f'-pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm} '
+                           f'-startTime {start_time}{self.drive_arg}')
+                    out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=1800)
+                    if (not isinstance(out, str) or f'FOREGROUND VALID loop={loop}' not in out.splitlines()
+                            or f'COUNTERS COMPLETE D{loop} {arm}' not in out.splitlines()):
+                        raise RuntimeError(f'BranchFetch Q0 missing receipt: D{loop} {arm}')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('BranchFetch partial results copy failed')
+                raise
         if self.h1 != 'off':
             try:
                 state_flag = ' -StateReplay' if self.state_replay else ''
