@@ -40,9 +40,17 @@ public class PetClinicCases {
         var parser = factory.newDocumentBuilder();
         var xpath = XPathFactory.newInstance().newXPath();
         var cases = new ArrayList<String>();
-        var runtime = List.of("java.runtime.version", "java.vendor", "os.arch");
+        boolean rebuilt = args.length == 6;
+        String vendor = rebuilt && !args[5].equals("R") ? "PetClinicLab" : "Microsoft";
+        var runtime = rebuilt ? List.of("java.runtime.version", "java.vendor", "os.arch", "java.vendor.version", "java.vm.info", "java.home")
+                : List.of("java.runtime.version", "java.vendor", "os.arch");
+        if (rebuilt) {
+            require(List.of("R", "A", "B").contains(args[5]) && System.getProperty("java.vm.info").contains("sharing")
+                    && Path.of(System.getProperty("java.home")).equals(Path.of(System.getenv("JAVA_HOME"))),
+                    "Unexpected image or CDS not active");
+        }
         require("25.0.5.1+2-LTS".equals(System.getProperty("java.runtime.version")) &&
-                "Microsoft".equals(System.getProperty("java.vendor")) && "aarch64".equals(System.getProperty("os.arch")),
+                vendor.equals(System.getProperty("java.vendor")) && "aarch64".equals(System.getProperty("os.arch")),
                 "Unexpected Java runtime");
         for (String suite : suites) {
             var xml = parser.parse(target.resolve("surefire-reports/TEST-" + suite + ".xml").toFile());

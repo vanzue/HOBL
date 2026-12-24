@@ -6,8 +6,8 @@ param(
     [string]$startTime = (Get-Date).ToString("o"),
     [int]$evidenceLoop = 0,
     [string]$WorkloadDrive = '',
-    [ValidateSet('off','wrapper','realpath','combined')][string]$experiment = 'off',
-    [ValidateSet('A','B','C')][string]$arm,
+    [ValidateSet('off','wrapper','realpath','combined','rebuilt')][string]$experiment = 'off',
+    [ValidateSet('A','B','C','R')][string]$arm,
     [object]$foregroundMonitor
 )
 
@@ -121,6 +121,12 @@ try {
         throw "Could not find Microsoft OpenJDK $jdkVersion."
     }
 
+    if ($experiment -eq 'rebuilt') {
+        if (!$WorkloadDrive -or !$foregroundMonitor -or !$evidenceLoop) { throw 'Incomplete CDS experiment' }
+        . "$PSScriptRoot\PetClinicImages.ps1"
+        $image = Select-LabImage -Control $javaHome -Variant $arm -Repository $repo -Loop $evidenceLoop -Data "$scriptDrive\hobl_data"
+        $javaHome = $image.home
+    }
     $Env:JAVA_HOME = $javaHome
     $Env:Path = "$Env:JAVA_HOME\bin;" + $Env:Path
     "Set JAVA_HOME to: $javaHome" | log
@@ -129,7 +135,11 @@ try {
     $javaOutput | log
     if ($LASTEXITCODE -ne 0) { throw "Failed to run $javaHome\bin\java.exe -version." }
     if ($javaOutput -notmatch '(?m)^openjdk version "25\.0\.5\.1"') {
-        throw "Expected Microsoft OpenJDK 25.0.5.1."
+        throw "Expected OpenJDK 25.0.5.1."
+    }
+    if ($experiment -eq 'rebuilt' -and ($javaOutput -notmatch '25\.0\.5\.1\+2-LTS, mixed mode, sharing' -or
+        !$javaOutput.Contains($image.vendorVersion))) {
+        throw 'Unexpected JDK build or CDS inactive'
     }
 
     $rev = (git -C $checkoutDir rev-parse HEAD 2>&1 | Out-String).Trim()
@@ -158,6 +168,7 @@ if ($experiment -ne 'off') {
     . "$PSScriptRoot\PetClinicPair.ps1"
     $pair = Initialize-Pair -Mode $experiment -Arm $arm -Loop $evidenceLoop -Repository $repo -Data "$scriptDrive\hobl_data"
     $launcher = $pair.launcher
+    if ($experiment -eq 'rebuilt') { $pair['image'] = $image }
 }
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
@@ -277,7 +288,9 @@ Write-RunPhaseMarker "phase.run_results.end"
 
 # Lab evidence only: retain test identities and coverage after the original timers stop.
 if ($evidenceLoop) {
-    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicCases.java" "$scriptDrive\hobl_data" "S$evidenceLoop" $mavenTestLog $buildTime $testTime
+    $expectedRuntime = @()
+    if ($experiment -eq 'rebuilt') { $expectedRuntime = @($arm) }
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicCases.java" "$scriptDrive\hobl_data" "S$evidenceLoop" $mavenTestLog $buildTime $testTime @expectedRuntime
     if ($LASTEXITCODE) { throw ' ERROR - Failed to verify PetClinic workload' }
     if ($experiment -ne 'off') {
         Save-Pair -Run $pair -BuildLog $mavenBuildLog -TestLog $mavenTestLog -Destination "$scriptDrive\hobl_data\cases-S$evidenceLoop"

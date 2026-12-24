@@ -99,6 +99,28 @@ class ForegroundTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scenario('1', drive='devdrive', verify='1', change='combined', loops='5')
 
+    def test_rebuilt_runtime_blocks(self):
+        from itertools import permutations
+        with patch('os.path.isfile', return_value=True):
+            obj = scenario('1', drive='devdrive', verify='1', change='rebuilt', loops='7', stage='CDS IMAGES READY')
+        files = {Path(c.args[0]).name for c in obj._upload.call_args_list}
+        self.assertTrue({'PetClinicImages.ps1', 'cds25-images.json', 'cds25-A.zip', 'cds25-B.zip',
+                         'CheckRealPath.java', 'PetClinicCacheHit.cmd'} <= files)
+        order = 'RAB' + 'RAB' + 'ABR' + 'BRA' + 'BAR' + 'RBA' + 'ARB'
+        self.assertEqual({order[i:i+3] for i in range(3, len(order), 3)},
+                         {''.join(p) for p in permutations('RAB')})
+        obj._call.side_effect = [f'CASES VALID S{i}\nFOREGROUND VALID loop={i}\nPAIR VALID rebuilt {i} {arm}'
+                                 for i, arm in enumerate(order, 1)]
+        obj.runTest()
+        self.assertEqual(obj._call.call_count, 23)  # drive query, image staging and 21 runs
+        for i, arm in enumerate(order, 1):
+            self.assertIn(f'-loop {i} -evidenceLoop {i} -experiment rebuilt -arm {arm} ',
+                          obj._call.call_args_list[i+1].args[0][1])
+        with patch('os.path.isfile', return_value=True), self.assertRaises(RuntimeError):
+            scenario('1', drive='devdrive', verify='1', change='rebuilt', loops='7', stage='')
+        with patch('os.path.isfile', return_value=False), self.assertRaises(RuntimeError):
+            scenario('1', drive='devdrive', verify='1', change='rebuilt', loops='7')
+
     def test_default_launch(self):
         obj = scenario('0')
         obj.runTest()

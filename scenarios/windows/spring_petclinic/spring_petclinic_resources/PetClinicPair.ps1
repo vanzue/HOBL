@@ -96,7 +96,10 @@ function Initialize-Pair([string]$Mode,[string]$Arm,[int]$Loop,[string]$Reposito
     if ($Mode -eq 'combined') {
         $order = 'ABC' + 'ABC' + 'BCA' + 'CAB' + 'CBA' + 'ACB' + 'BAC'; $width = 3
     }
-    if ($Mode -notin 'wrapper','realpath','combined' -or $Loop -lt 1 -or $Loop -gt $order.Length -or [string]$order[$Loop-1] -cne $Arm) { throw ' ERROR - Wrong arm order' }
+    if ($Mode -eq 'rebuilt') {
+        $order = 'RAB' + 'RAB' + 'ABR' + 'BRA' + 'BAR' + 'RBA' + 'ARB'; $width = 3
+    }
+    if ($Mode -notin 'wrapper','realpath','combined','rebuilt' -or $Loop -lt 1 -or $Loop -gt $order.Length -or [string]$order[$Loop-1] -cne $Arm) { throw ' ERROR - Wrong arm order' }
     if ($env:MAVEN_OPTS -or $env:MVNW_REPOURL -or $env:MVNW_VERBOSE -or $env:JDK_JAVA_OPTIONS -or $env:_JAVA_OPTIONS) { throw ' ERROR - Unexpected Maven/JDK options' }
     $checkout = (Get-Location).Path
     Assert-PinnedText "$checkout\mvnw.cmd" 'BDDEECD8B479696FB18394C3347CF6CD97AE87A2272D5CD20BEB4CABE85F65FE'
@@ -104,7 +107,7 @@ function Initialize-Pair([string]$Mode,[string]$Arm,[int]$Loop,[string]$Reposito
     $mvn = "$env:MAVEN_USER_HOME\wrapper\dists\apache-maven-3.10.2\029671b4cede4cdd1ecdf50317a87c5a891b68e78ab1d012b4086b815835387d\bin\mvn.cmd"
     if (!(Test-Path -LiteralPath $mvn -PathType Leaf)) { throw ' ERROR - No pinned Maven cache hit' }
     $run = [ordered]@{mode=$Mode; arm=$Arm; loop=$Loop; pair=[int][Math]::Floor(($Loop-1)/$width); launcher='.\mvnw.cmd'; mvn=(Get-FileHash -LiteralPath $mvn).Hash}
-    if ($Mode -eq 'combined' -or ($Mode -eq 'wrapper' -and $Arm -eq 'B')) {
+    if ($Mode -in 'combined','rebuilt' -or ($Mode -eq 'wrapper' -and $Arm -eq 'B')) {
         $run.launcher = "$PSScriptRoot\PetClinicCacheHit.cmd"
     }
     if ($Mode -in 'realpath','combined') {
@@ -134,7 +137,13 @@ function Save-Pair($Run,[string]$BuildLog,[string]$TestLog,[string]$Destination)
         $file = if ($phase -eq 'package') { $BuildLog } else { $TestLog }
         $body = [IO.File]::ReadAllText($file) -replace '\x1b\[[0-9;]*m',''
         $hit = $body.Contains('PETCLINIC WRAPPER CACHE HIT 3.10.2')
-        if ($hit -ne ($Run.mode -eq 'combined' -or ($Run.mode -eq 'wrapper' -and $Run.arm -eq 'B'))) { throw " ERROR - Unexpected launcher for $phase" }
+        if ($hit -ne ($Run.mode -in 'combined','rebuilt' -or ($Run.mode -eq 'wrapper' -and $Run.arm -eq 'B'))) { throw " ERROR - Unexpected launcher for $phase" }
+        if ($Run.mode -eq 'rebuilt') {
+            if (!$body.Contains('Picked up JAVA_TOOL_OPTIONS: ' + $env:JAVA_TOOL_OPTIONS) -or
+                !$body.Contains('-Xshare:on') -or $body -match 'Xshare:off|--patch-module|PETCLINIC REALPATH|Unable to use shared archive') {
+                throw " ERROR - Invalid CDS options for $phase"
+            }
+        }
         $count = [regex]::Matches($body,'PETCLINIC REALPATH arm=([AB]) stock=(\d+) fast=(\d+)')
         if ($count.Count -ne [int]($Run.pathArm -in 'A','B')) { throw " ERROR - Wrong path probe count for $phase ($($count.Count))" }
         $phaseResult = [ordered]@{cacheHit=$hit}

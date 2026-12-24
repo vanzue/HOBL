@@ -6,8 +6,8 @@ param(
     [Parameter(Mandatory)][string]$startTime,
     [int]$evidenceLoop = 0,
     [string]$WorkloadDrive = '',
-    [ValidateSet('off','wrapper','realpath','combined')][string]$experiment = 'off',
-    [ValidateSet('A','B','C')][string]$arm,
+    [ValidateSet('off','wrapper','realpath','combined','rebuilt')][string]$experiment = 'off',
+    [ValidateSet('A','B','C','R')][string]$arm,
     [guid]$runId
 )
 
