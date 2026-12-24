@@ -6,6 +6,11 @@ LOG_DIR="/Users/Shared/hobl_data"
 METRICS_FILE="$LOG_DIR/mac_spring_petclinic_results.csv"
 LOG_FILE="$LOG_DIR/mac_spring_petclinic_run.log"
 ROUND_LABEL=${1-}
+COUNTER_ARM=${2-}
+if [ "$#" -gt 2 ] || { [ -n "$COUNTER_ARM" ] && [ "${ROUND_LABEL}:${COUNTER_ARM}" != D1:bridge4 ]; }; then
+    echo ' ERROR - Invalid counter arm'
+    exit 1
+fi
 
 # Create log directory if it doesn't exist
 if [ ! -d "$LOG_DIR" ]; then
@@ -145,7 +150,9 @@ save_power() {
 run_timed() {
     local phase="$1"
     shift
-    if [ "$ROUND_LABEL" = D1 ]; then
+    if [ "$COUNTER_ARM" = bridge4 ]; then
+        /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "$phase" "$@"
+    elif [ "$ROUND_LABEL" = D1 ]; then
         /usr/bin/python3 "$RESOURCES/petclinic_counters.py" "$ROUND_DIR" "$phase" "$@"
     else
         "$@"
@@ -171,6 +178,15 @@ if [ -n "$ROUND_LABEL" ]; then
     ' "$ROUND_DIR/power-settings.txt"; then
         log " ERROR - Paired run requires automatic AC power mode; see power-settings.txt"
         exit 1
+    fi
+    if [ "$COUNTER_ARM" = bridge4 ]; then
+        # No online prep, checkout changes, alternative agent, or fallback to the guided template.
+        if [ -n "${H1_WATCH_DIR-}" ] || [ "$(git rev-parse HEAD)" != 1a87d2987d2cb7bd4247859db286b068cad1c40c ] ||
+                ! git diff --quiet HEAD --; then
+            log ' ERROR - Bridge4 needs the unchanged application without H1'
+            exit 1
+        fi
+        trap 'pmset -g custom > "$ROUND_DIR/power-settings-end.txt"; pmset -g batt > "$ROUND_DIR/power-end.txt"' EXIT
     fi
     save_power before
 fi
@@ -217,6 +233,11 @@ if [ -n "$ROUND_LABEL" ]; then
     check_status "Offline JaCoCo reporting"
     "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$ROUND_DIR" "$build_real" "$test_real" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
+    if [ "$COUNTER_ARM" = bridge4 ]; then
+        /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" check >> "$LOG_FILE" 2>&1
+        check_status 'Bridge4 archive check'
+        log 'BRIDGE4 ARCHIVED D1'
+    fi
 fi
 
 # ============================================================================

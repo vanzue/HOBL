@@ -23,6 +23,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'paired_ac', '0')
     Params.setDefault(module, 'concurrency_trace', '0')
     Params.setDefault(module, 'pmu_inventory', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'bridge4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -41,6 +42,15 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         if inventory not in ('0', '1'):
             raise ValueError('pmu_inventory must be 0/1')
         self.pmu_inventory = inventory == '1'
+        bridge = Params.get(self.module, 'bridge4_q0')
+        if bridge not in ('0', '1'):
+            raise ValueError('bridge4_q0 must be 0/1')
+        self.bridge4 = bridge == '1'
+        if self.bridge4 and (self.platform.lower() != 'macos' or self.loops != '1' or self.pmu_inventory
+                             or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
+                             or Params.get('global', 'config_check') != '0'
+                             or Params.get('global', 'tools').split() != ['run_report']):
+            raise ValueError('Bridge4 requires a single paired D1 without replay or device tools')
         if self.pmu_inventory:
             if (self.platform.lower() != 'macos' or self.loops != '1' or self.paired_ac or self.concurrency_trace
                     or self.mode != 'off' or Params.get('global', 'iterations') != '1'
@@ -69,6 +79,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
+            if self.bridge4:
+                raise RuntimeError('Bridge4 requires the prepared PetClinic checkout; no online prep or extra run')
             logging.info("Preparing for first use.")
 
             # Copy over resources to DUT
@@ -90,6 +102,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if self.concurrency_trace:
                 files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java'),
                               r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
+            if self.bridge4:
+                files.append(os.path.join(source, 'petclinic_bridge4.py'))
             if self.h1 != 'off':
                 files.append(os.path.join(source, 'h1_mac.py'))
                 extra = ('prefix.tsv','prefix.sha') if self.mode in ('stateq','states') else ()
@@ -109,6 +123,19 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if not isinstance(output, str) or 'PMU INVENTORY COMPLETE' not in output.splitlines():
                 raise RuntimeError('Missing Mac PMU inventory receipt')
             return
+        if self.bridge4:
+            try:
+                script = f'{self.target}/{self.module}_run.sh D1 bridge4'
+                out = self._call(['zsh', script], timeout=3600, fail_on_exception=False)
+                if not isinstance(out, str) or not {'BRIDGE4 ARCHIVED D1', 'PAIRED VALID D1'} <= set(out.splitlines()):
+                    raise RuntimeError('Missing Bridge4 application or archive receipt')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('Bridge4 partial results copy failed')
+                raise
         if self.h1 != 'off':
             try:
                 out = self._call(['/usr/bin/python3', f'"{self.target}/h1_mac.py" {self.mode}'],

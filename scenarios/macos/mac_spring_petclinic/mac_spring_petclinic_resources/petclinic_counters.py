@@ -55,14 +55,15 @@ def recording_env(tmp, out, phase, role):
     return dict(os.environ, HOBL_PETCLINIC_GATE=str(tmp), JAVA_TOOL_OPTIONS=options)
 
 
-def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=None):
+def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=None, *, options=None, progress=None):
     lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
     notice = 'hobl.petclinic.' + uuid.uuid4().hex
     token, state = ctypes.c_int(), ctypes.c_int()
     if lib.notify_register_check(notice.encode(), ctypes.byref(token)):
         raise RuntimeError('Cannot register for Instruments readiness')
     runner = recorder = None
-    info = dict(role=role)
+    info = {} if progress is None else progress
+    info['role'] = role
     try:
         if lib.notify_check(token, ctypes.byref(state)):
             raise RuntimeError('Cannot prime Instruments readiness')
@@ -79,9 +80,12 @@ def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=Non
         if min(pid, java_tid, kernel_tid) <= 0:
             raise RuntimeError('Invalid target JVM identity')
         info.update(pid=pid, java_tid=java_tid, kernel_tid=kernel_tid)
-        recorder = subprocess.Popen([exe, 'record', '--no-prompt', '--template', 'CPU Counters',
-                                     '--attach', str(pid), '--output', trace, '--notify-tracing-started', notice],
-                                    env=env, stdout=stream, stderr=subprocess.STDOUT)
+        args = [exe, 'record', '--no-prompt', '--template', 'CPU Counters']
+        if options is not None:
+            args.extend(['--recording-options', str(options)])
+            info['record_options'] = options.name
+        args.extend(['--attach', str(pid), '--output', trace, '--notify-tracing-started', notice])
+        recorder = subprocess.Popen(args, env=env, stdout=stream, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 90
         while recorder.poll() is None and time.monotonic() < deadline:
             if lib.notify_check(token, ctypes.byref(state)):
@@ -113,6 +117,9 @@ def capture(exe, env, tmp, trace, role, command, work_env, stream, child_log=Non
                 recorder.kill()
                 recorder.wait()
                 raise RuntimeError('Instruments failed to finalize')
+        if progress is not None:
+            info.update(workload_exit=runner.returncode if runner else None,
+                        recorder_exit=recorder.returncode if recorder else None)
     if recorder.returncode:
         raise RuntimeError(f'Instruments exited with {recorder.returncode}')
     return info

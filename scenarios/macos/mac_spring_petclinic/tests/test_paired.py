@@ -18,7 +18,7 @@ spec.loader.exec_module(counters)
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
-                      pmu_inventory='0', config_check='1',
+                      pmu_inventory='0', bridge4_q0='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -34,6 +34,41 @@ class PairedMacTests(unittest.TestCase):
         s._upload = Mock()
         s._call = Mock()
         return s
+
+    def test_bridge4_single_diagnostic_and_partial_copy(self):
+        s = self.scenario(bridge4_q0='1', config_check='0', loops='1', concurrency_trace='1', tools='run_report')
+        s.setUp()
+        files = [PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list]
+        self.assertEqual(set(files), {'petclinic_bridge4.py', 'petclinic_counters.py', 'mac_spring_petclinic_run.sh',
+                                      'PetClinicGate.java', 'concurrency.jfc', 'PetClinicEvidence.java'})
+        self.assertTrue(all(c.args[1] == s.target and not c.kwargs['check_modified'] for c in s._upload.call_args_list))
+        s._call.return_value = 'BRIDGE4 ARCHIVED D1\nPAIRED VALID D1'
+        s.runTest()
+        s._call.assert_called_once_with(['zsh', s.target + '/mac_spring_petclinic_run.sh D1 bridge4'],
+                                        timeout=3600, fail_on_exception=False)
+        s._copy_data_from_remote = Mock()
+        s.result_dir = 'out'
+        s._call.return_value = 'PAIRED VALID D1'
+        with self.assertRaises(RuntimeError):
+            s.runTest()
+        s._copy_data_from_remote.assert_called_once_with('out')
+
+    def test_bridge4_rejects_extra_runs_tools_or_replay(self):
+        opts = dict(bridge4_q0='1', config_check='0', loops='1', concurrency_trace='1', tools='run_report')
+        for changes in [dict(loops='2'), dict(attempts='2'), dict(iterations='2'), dict(h1='stateq'),
+                        dict(pmu_inventory='1'), dict(bridge4_q0='yes'), dict(tools='display_brightness run_report'),
+                        dict(concurrency_trace='0'), dict(paired_ac='0'), dict(config_check='1'), dict(platform='windows')]:
+            s = self.scenario(**{**opts, **changes})
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+            s._upload.assert_not_called()
+        s = self.scenario(**opts)
+        s.checkPrepStatus.return_value = 'no prepared workload'
+        with self.assertRaisesRegex(RuntimeError, 'no online prep'):
+            s.setUp()
+        s._call.assert_not_called()
+        s._upload.assert_not_called()
 
     def test_pmu_inventory_skips_prep_and_never_starts_workload(self):
         s = self.scenario(pmu_inventory='1', config_check='0', paired_ac='0', loops='1', tools='run_report')
