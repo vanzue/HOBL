@@ -13,7 +13,8 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
-    [ValidateSet('Base','BranchFetch','DataRefill','Stall4')][string]$counterArm,
+    [ValidateSet('Base','BranchFetch','DataRefill','Stall4','BackendSplit')][string]$counterArm,
+    [ValidateSet('Stall4','BackendSplit')][string]$stallProfile = 'Stall4',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$stallHost,
     [guid]$runId
 )
@@ -22,8 +23,10 @@ $ErrorActionPreference = 'Stop'
 if ($counterArm -and ($h1 -or !$pairedAC -or !$concurrencyTrace -or !$pairedPmu -or $threadPin -or $affinityMask)) {
     throw ' ERROR - Counter qualification requires a standalone paired diagnostic'
 }
-if (($counterArm -eq 'Stall4' -and !$stallHost) -or ($stallHost -and $counterArm -notin 'Base','Stall4')) {
-    throw ' ERROR - Stall4 requires the designated DUT for both diagnostic rounds'
+if (($counterArm -in 'Stall4','BackendSplit' -and !$stallHost) -or
+    ($stallHost -and $counterArm -notin 'Base',$stallProfile) -or
+    ($PSBoundParameters.ContainsKey('stallProfile') -and !$stallHost)) {
+    throw ' ERROR - Stall counter qualification requires a matching profile and designated DUT'
 }
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 $data = "$scriptDrive\hobl_data"

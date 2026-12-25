@@ -27,6 +27,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'branchfetch_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'datarefill_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'stall4_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'backendsplit_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -101,17 +102,18 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if arm4a not in (None, '', '0', '1'):
             raise ValueError('arm4a must be 0 or 1')
         arms = {name: Params.get(self.module, name.lower() + '_q0')
-                for name in ('BranchFetch', 'DataRefill', 'Stall4')}
+                for name in ('BranchFetch', 'DataRefill', 'Stall4', 'BackendSplit')}
         enabled = [name for name, value in arms.items() if value == '1']
         if len(enabled) > 1 or any(value not in ('0', '1') for value in arms.values()):
             raise ValueError('Counter Q0 flags must be 0/1 and are mutually exclusive')
         self.counter_arm = enabled[0] if enabled else None
         self.stall_arg = ''
-        if self.counter_arm == 'Stall4':
+        if self.counter_arm in ('Stall4', 'BackendSplit'):
             host = Params.get('global', 'dut_name')
             if self.platform.lower() != 'windows' or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,14}', host):
-                raise ValueError('Stall4 requires a named Windows DUT')
-            self.stall_arg = f' -stallHost {host}'
+                raise ValueError(f'{self.counter_arm} requires a named Windows DUT')
+            # D1 also checks the proposed D2 definitions without registering them.
+            self.stall_arg = f' -stallHost {host} -stallProfile {self.counter_arm}'
         if self.counter_arm and (self.h1 != 'off' or arm4a != '1' or not self.paired_pmu or self.loops != '2'
                                  or drive.rstrip(':').upper() != 'D' or thread_pin or affinity_mask
                                  or Params.get(ppm, 'recover_22440') != '0'):
@@ -179,8 +181,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             receipt is not None and self.prep_status_enable and
             not self._check_remote_file_exists(receipt, in_exec_path=False)
         )
-        if self.counter_arm == 'Stall4' and (needs_prep or not self.prep_status_enable):
-            raise RuntimeError('Stall4 requires the prepared ReFS checkout; no extra prep run')
+        if self.stall_arg and (needs_prep or not self.prep_status_enable):
+            raise RuntimeError(f'{self.counter_arm} requires the prepared ReFS checkout; no extra prep run')
         if needs_prep:
             logging.info("Preparing for first use.")
 
@@ -204,7 +206,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
             if self.concurrency_trace:
                 files.append('concurrency.jfc')
-            if self.counter_arm == 'Stall4':
+            if self.stall_arg:
                 files.append('StallCounters.ps1')
             if self.thread_pin:
                 files.append('PetClinicPinAgent.java')

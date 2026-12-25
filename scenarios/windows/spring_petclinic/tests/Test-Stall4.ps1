@@ -1,6 +1,9 @@
 # Copyright (c) Microsoft. Licensed under the MIT license.
 # Run the actual readiness checks, session validator, and named cleanup against local fixtures only.
+param([ValidateSet('Stall4','BackendSplit')][string]$Kind='Stall4')
 $ErrorActionPreference='Stop'
+$split=$Kind -eq 'BackendSplit'
+$first,$second=if ($split) {'HoblBeMem8164','HoblBeCpu816A'} else {'HoblStallFe23','HoblStallBe24'}
 $scenario=Split-Path $PSScriptRoot -Parent
 $src=Join-Path $scenario 'spring_petclinic_resources'
 $profiles=(Resolve-Path "$scenario\..\..\..\providers").Path
@@ -42,7 +45,7 @@ $action | Add-Content "$pairedDir\calls"
 switch($action) {
     '-profiles' {
         if ($fault -eq 'schema') {exit 4}
-        ' CpiStall4  PetClinic Main - sample'
+        if ($fault -eq 'wrongProfile') {' CpiStall4  old pair'} else {" Cpi$Kind  PetClinic sample"}
     }
     '-pmcsessions' {
         if (($Name -eq 'pmc-before' -and $fault -ne 'busy') -or ($Name -eq 'pmc-after' -and $fault -ne 'leftover')) {
@@ -52,10 +55,10 @@ switch($action) {
             elseif ($fault -eq 'changed' -and $Name -eq 'pmc-between') {'Logger Id : 7'}
             else {"Logger Id`t: 7"}
             "Profile Sources`t: CycleCount(42)"
-            if ($counterArm -eq 'Stall4') {"`t  HoblStallBe24($be)"}
+            if ($counterArm -eq $Kind) {"`t  $second($be)"}
             "`t  InstructionRetired(33)"
-            if ($counterArm -eq 'Stall4' -and $fault -ne 'missing') {
-                if ($fault -eq 'wrongId') {'  HoblStallFe23(35)'} else {"`t  HoblStallFe23($fe)"}
+            if ($counterArm -eq $Kind -and $fault -ne 'missing') {
+                if ($fault -eq 'wrongId') {"  $first(35)"} else {"`t  $first($fe)"}
             }
             if ($fault -eq 'extra') {'  ExtraSource(65)'}
             if ($fault -eq 'hook') {'Hook Ids : 1316 51'} else {"Hook Ids`t: 1316"}
@@ -70,11 +73,17 @@ switch($action) {
         $owner=if ($Name -eq 'pmc-active-sources') {' 7'} else {''}
         " 33 InstructionRetired 65536 4096 2147483647$owner"
         " 42 CycleCount 65536 4096 2147483647$owner"
-        if ($fault -eq 'preexisting' -or ($counterArm -eq 'Stall4' -and ($owner -or ($Name -eq 'pmc-after-sources' -and $fault -eq 'retained')))) {
+        if ($split -and $fault -ne 'cleanBoot') {
+            $oldOwner=if ($fault -eq 'occupied') {' 11'} else {''}
+            ' 74 HoblStallBe24 33554435 4096 2147483647'
+            if ($fault -ne 'oldLost' -or $Name -eq 'pmc-sources') {" 75 HoblStallFe23 33554435 4096 2147483647$oldOwner"}
+        }
+        if ($fault -eq 'preexisting' -or ($counterArm -eq $Kind -and ($owner -or ($Name -eq 'pmc-after-sources' -and $fault -eq 'retained')))) {
             if ($fault -eq 'owner') {$owner=' 11'}
+            if ($fault -eq 'unowned') {$owner=''}
             if ($fault -eq 'collision') {$fe=35}
-            " $fe HoblStallFe23 33554435 4096 2147483647$owner"
-            " $be HoblStallBe24 33554435 4096 2147483647$owner"
+            " $fe $first 33554435 4096 2147483647$owner"
+            " $be $second 33554435 4096 2147483647$owner"
         }
     }
     '-start' {
@@ -92,16 +101,18 @@ exit 0
 '@ | Set-Content -LiteralPath $mock
 $stallHost='TEST-N1X';$pairedPmu=1;$origJavaToolOptions=$env:JAVA_TOOL_OPTIONS
 try {
-    foreach ($counterArm in 'Base','Stall4') {
+    foreach ($counterArm in 'Base',$Kind) {
         $pairedRound=if ($counterArm -eq 'Base') {1} else {2}
         $label="D$pairedRound";$traceRun="$pairedRound-$([guid]::NewGuid())"
         $patterns=@{ok='';wrongCpu='model for CPU';wrongHost='selected native';schema='WPR stall-profiles failed';busy='exclusive PMC';
-            stale='Unexpected Stall4 profile bytes';
-            preexisting='Preexisting Stall4';start='WPR wpr-start failed';hook='logger or hook';extra='Invalid .* counter';
+            stale="Unexpected $Kind profile bytes";
+            preexisting="Preexisting $Kind";start='WPR wpr-start failed';hook='logger or hook';extra='Invalid .* counter';
             drift='Mismatched PMC source owner';changed='session changed';
             stop='WPR wpr-stop failed';leftover='after named stop'}
-        if ($counterArm -eq 'Stall4') {
+        if ($split) {$patterns+=@{cleanBoot='';occupied='Occupied PMC';oldLost='catalog changed';wrongProfile='did not enumerate'}}
+        if ($counterArm -eq $Kind) {
             $patterns+=@{retained='';differentIds='';missing='Mismatched PMC source owner';collision='Duplicate PMC';owner='Mismatched PMC source owner';wrongId='Invalid .* counter'}
+            if ($split) {$patterns+=@{unowned='Mismatched PMC source owner'}}
         }
         foreach ($fault in ($patterns.Keys|Sort-Object)) {
             $fe=201;$be=202
@@ -110,27 +121,27 @@ try {
             $pairedDir=(New-Item -ItemType Directory -Path "$root\$label-$fault").FullName
             $failure=''
             try {
-                $fixture=if ($fault -eq 'stale') {'CpiDataRefill.wprp'} else {'CpiStall4.wprp'}
-                Initialize-StallQualification $stallHost "$profiles\$fixture"
+                $fixture=if ($fault -eq 'stale') {'CpiDataRefill.wprp'} else {"Cpi$Kind.wprp"}
+                $stallSpec=Initialize-StallQualification $stallHost "$profiles\$fixture" $Kind
                 & $run
             } catch {$failure=$_.Exception.Message}
             if ([bool]$failure -ne [bool]$patterns[$fault] -or $failure -notmatch $patterns[$fault]) {
                 throw "Unexpected result for $label $fault : $failure"
             }
             $calls=@(if (Test-Path "$pairedDir\calls") {Get-Content "$pairedDir\calls"})
-            $attempted=$fault -notin 'wrongCpu','wrongHost','schema','busy','preexisting','stale'
+            $attempted=$fault -notin 'wrongCpu','wrongHost','schema','busy','preexisting','stale','wrongProfile','occupied'
             $started=$attempted -and $fault -ne 'start'
             if (@($calls|Where-Object {$_ -eq '-start'}).Count -ne [int]$attempted -or
                 @($calls|Where-Object {$_ -eq '-stop'}).Count -ne [int]$started) {throw "Wrong lifecycle: $fault"}
             if ($attempted -and (!(Test-Path "$pairedDir\pmc-after.txt") -or !(Test-Path "$pairedDir\pmc-after-sources.txt"))) {
                 throw "Missing cleanup evidence: $fault"
             }
-            $expected=if ($fault -in 'ok','retained','differentIds','leftover','stop') {'package,test'}elseif ($fault -in 'drift','changed') {'package'}else{''}
+            $expected=if ($fault -in 'ok','retained','differentIds','leftover','stop','cleanBoot') {'package,test'}elseif ($fault -in 'drift','changed') {'package'}else{''}
             if (($markers -join ',') -cne $expected) {throw "Unexpected application invocation: $fault"}
             if (!$failure) {
                 if (($calls -join ',') -ne '-profiles,-pmcsessions,-pmcsources,-start,-pmcsessions,-pmcsources,-pmcsessions,-pmcsessions,-stop,-pmcsessions,-pmcsources') {throw 'Wrong recorder call order'}
                 $stored=Get-Content -LiteralPath "$pairedDir\stall-definitions.txt" -Raw
-                if (($stored -match 'HoblStall') -ne ($fault -eq 'retained')) {throw 'Incorrect definition state'}
+                if (($stored.Contains($first) -and $stored.Contains($second)) -ne ($fault -eq 'retained')) {throw 'Incorrect definition state'}
             }
             "PASS $label $counterArm $fault"
         }

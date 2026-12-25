@@ -13,7 +13,8 @@ param(
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
-    [ValidateSet('Base','BranchFetch','DataRefill','Stall4')][string]$counterArm,
+    [ValidateSet('Base','BranchFetch','DataRefill','Stall4','BackendSplit')][string]$counterArm,
+    [ValidateSet('Stall4','BackendSplit')][string]$stallProfile = 'Stall4',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$stallHost,
     [object]$foregroundMonitor
 )
@@ -25,10 +26,12 @@ if ($counterArm -and (!$pairedPmu -or $h1Anchor -or $threadPin -or $affinityMask
         $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS' -or
         ($counterArm -eq 'Base' -and $pairedRound -ne 1) -or
         ($counterArm -ne 'Base' -and $pairedRound -ne 2))) {
-    throw ' ERROR - Expected D1 Base, D2 BranchFetch, DataRefill or Stall4, no H1 or placement overrides'
+    throw ' ERROR - Expected D1 Base, D2 extended profile, no H1 or placement overrides'
 }
-if (($counterArm -eq 'Stall4' -and !$stallHost) -or ($stallHost -and $counterArm -notin 'Base','Stall4')) {
-    throw ' ERROR - Unexpected Stall4 round or missing DUT'
+if (($counterArm -in 'Stall4','BackendSplit' -and !$stallHost) -or
+    ($stallHost -and $counterArm -notin 'Base',$stallProfile) -or
+    ($PSBoundParameters.ContainsKey('stallProfile') -and !$stallHost)) {
+    throw ' ERROR - Unexpected stall profile or missing DUT'
 }
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
@@ -259,7 +262,7 @@ if ($pairedRound) {
 if ($stallHost) {
     . "$PSScriptRoot\StallCounters.ps1"
     $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
-    Initialize-StallQualification $stallHost "$PSScriptRoot\CpiStall4.wprp"
+    $stallSpec = Initialize-StallQualification $stallHost "$PSScriptRoot\Cpi${stallProfile}.wprp" $stallProfile
 }
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
@@ -332,7 +335,7 @@ if ($threadPin) {
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
     if (!$stallHost) { $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source }
-    $extended = $counterArm -in 'BranchFetch','DataRefill','Stall4'
+    $extended = $counterArm -in 'BranchFetch','DataRefill','Stall4','BackendSplit'
     $profileFile = if ($extended) { "Cpi${counterArm}.wprp" } else { 'petclinic_arm64_concurrency.wprp' }
     $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileFile)).FullName
     $instance = "PetClinic-$traceRun"
