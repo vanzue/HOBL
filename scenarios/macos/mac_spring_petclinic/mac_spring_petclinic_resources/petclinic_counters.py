@@ -1,4 +1,4 @@
-"""Attach Instruments to the package JVM or the Surefire fork in the single diagnostic round."""
+"""Attach Instruments only to the package JVM or the Surefire fork of a diagnostic round."""
 import ctypes
 import gzip
 import json
@@ -155,14 +155,31 @@ def verify(exe, env, trace, toc, info):
 
 
 def main(out, phase, command):
-    if out.name != 'paired-D1' or phase not in ('build', 'test') or not command:
-        raise ValueError('Only the D1 package and test commands can be profiled')
+    if phase not in ('build', 'test') or not command:
+        raise ValueError('Only the package and test commands can be profiled')
+    intent = out / 'order-intent.txt'
+    if intent.is_file():
+        order = {'paired-D1': 'B', 'paired-D2': 'A', 'paired-D3': 'A', 'paired-D4': 'B'}.get(out.name)
+        if (not order or intent.read_text().splitlines()[0] != order or os.environ.get('H1_WATCH_DIR')
+                or command[:2] != ['/usr/bin/time', '-p'] or './mvnw' not in command):
+            raise ValueError('Invalid order crossover round')
+        opts = ['-DskipTests', 'package'] if phase == 'build' else [
+            f'-Dmaven.test.additionalClasspath={out}/order-classes',
+            '-Djunit.jupiter.testclass.order.default=hobl.order.PetClinicOrder',
+            f'-Dhobl.petclinic.sequence={order}', 'test']
+        if command[command.index('./mvnw') + 1:] != ['-o', '-Dmaven.repo.local=/Users/Shared/hobl_bin/m2-spring-petclinic', *opts]:
+            raise ValueError('Unexpected order crossover Maven command')
+    elif out.name != 'paired-D1':
+        raise ValueError('Only D1 can be profiled outside the order crossover')
     role = 'package' if phase == 'build' else 'fork'
     exe, env = instruments()
     with tempfile.TemporaryDirectory(prefix='petclinic-') as folder, (out / f'{role}-xctrace.log').open('x') as stream:
         tmp = Path(folder)
         trace = tmp / f'{role}.trace'
         work_env = recording_env(tmp, out, phase, role)
+        if intent.is_file():
+            work_env['JAVA_TOOL_OPTIONS'] += (f' "-Xlog:gc+init,gc+task,gc,safepoint:file={out}/{phase}-%p.log:'
+                                             'utc,uptimenanos,pid,tid,level,tags:filecount=0"')
         info = None
         try:
             info = capture(exe, env, tmp, trace, role, command, work_env, stream)

@@ -28,6 +28,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'datarefill_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'stall4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'backendsplit_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'order_cross', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -107,6 +108,17 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if len(enabled) > 1 or any(value not in ('0', '1') for value in arms.values()):
             raise ValueError('Counter Q0 flags must be 0/1 and are mutually exclusive')
         self.counter_arm = enabled[0] if enabled else None
+        order = Params.get(self.module, 'order_cross')
+        if order not in ('0', '1'):
+            raise ValueError('order_cross must be 0 or 1')
+        self.order_cross = order == '1'
+        if self.order_cross:
+            self.order_host = Params.get('global', 'dut_name')
+            if (self.platform.lower() != 'windows' or self.loops != '4' or self.counter_arm or self.h1 != 'off'
+                    or self.core_freq_unlock or thread_pin or affinity_mask or arm4a != '1' or not self.paired_pmu
+                    or drive.rstrip(':').upper() != 'D' or Params.get(ppm, 'recover_22440') != '0'
+                    or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,14}', self.order_host)):
+                raise ValueError('Order crossover requires four unpinned D: Arm 4a Base diagnostics on the named DUT')
         self.stall_arg = ''
         if self.counter_arm in ('Stall4', 'BackendSplit'):
             host = Params.get('global', 'dut_name')
@@ -128,7 +140,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                 raise ValueError('Arm 4a requires paired_ac without core_freq_unlock or affinity_mask')
             if thread_pin and (self.concurrency_trace or thread_pin not in ('19:0x7FFFF', '19:0x783E0')):
                 raise ValueError('Arm 4a thread_pin is limited to untraced CPU19 scoring arms 1A and 1B')
-            if self.h1 == 'off' and self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
+            if not self.order_cross and self.h1 == 'off' and self.concurrency_trace and (not self.paired_pmu or self.loops != '2'):
                 raise ValueError('Arm 4a diagnostics require loops=2 and paired_pmu=1')
         if self.core_freq_unlock:
             if self.paired_ac or self.concurrency_trace or affinity_mask or thread_pin:
@@ -142,7 +154,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
@@ -181,8 +193,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             receipt is not None and self.prep_status_enable and
             not self._check_remote_file_exists(receipt, in_exec_path=False)
         )
-        if self.stall_arg and (needs_prep or not self.prep_status_enable):
-            raise RuntimeError(f'{self.counter_arm} requires the prepared ReFS checkout; no extra prep run')
+        if (self.stall_arg or self.order_cross) and (needs_prep or not self.prep_status_enable):
+            raise RuntimeError(f'{self.counter_arm or "Order crossover"} requires the prepared ReFS checkout; no extra prep run')
         if needs_prep:
             logging.info("Preparing for first use.")
 
@@ -206,7 +218,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
             if self.concurrency_trace:
                 files.append('concurrency.jfc')
-            if self.stall_arg:
+            if self.stall_arg or self.order_cross:
                 files.append('StallCounters.ps1')
             if self.thread_pin:
                 files.append('PetClinicPinAgent.java')
@@ -227,8 +239,12 @@ class SpringPetClinic(core.app_scenario.Scenario):
             self._upload(r'scenarios\common\petclinic_trace\PetClinicEvidence.java', self.target, check_modified=False)
             if self.concurrency_trace:
                 self._upload(r'providers\petclinic_arm64_concurrency.wprp', self.target, check_modified=False)
+            if self.order_cross:
+                for name in ('PetClinicOrder.java', 'petclinic_order.tsv'):
+                    self._upload(fr'scenarios\common\petclinic_trace\{name}', self.target, check_modified=False)
             if self.counter_arm:
                 self._upload(fr'providers\Cpi{self.counter_arm}.wprp', self.target, check_modified=False)
+            if self.counter_arm or self.order_cross:
                 self._upload(fr'scenarios\windows\{self.module}\{self.resources}\spring_petclinic_volume.ps1',
                              self.target, check_modified=False)
             # The diagnostic runner owns one named WPR session, not HOBL's whole-plan collector.
@@ -255,17 +271,26 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, expected_exit_code="0", timeout=900)
             return
         start_time = datetime.now().astimezone().isoformat()
-        if self.counter_arm:
+        if self.counter_arm or self.order_cross:
             try:
-                for loop, arm in enumerate(('Base', self.counter_arm), 1):
-                    logging.info('%s Q0 diagnostic D%d: %s', self.counter_arm, loop, arm)
+                arms = ('Base',) * 4 if self.order_cross else ('Base', self.counter_arm)
+                for loop, arm in enumerate(arms, 1):
+                    extra = self.stall_arg
+                    if self.order_cross:
+                        order = 'ABBA'[loop - 1]
+                        extra = f' -orderArm {order} -orderHost {self.order_host}'
+                        logging.info('Order crossover D%d: %s', loop, order)
+                    else:
+                        logging.info('%s Q0 diagnostic D%d: %s', self.counter_arm, loop, arm)
                     cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
-                           f'-pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm}{self.stall_arg} '
+                           f'-pairedAC 1 -concurrencyTrace 1 -pairedPmu 1 -counterArm {arm}{extra} '
                            f'-startTime {start_time}{self.drive_arg}')
                     out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=1800)
                     if (not isinstance(out, str) or f'FOREGROUND VALID loop={loop}' not in out.splitlines()
                             or f'COUNTERS COMPLETE D{loop} {arm}' not in out.splitlines()):
-                        raise RuntimeError(f'{self.counter_arm} Q0 missing receipt: D{loop} {arm}')
+                        raise RuntimeError(f'{self.counter_arm or "Order crossover"} Q0 missing receipt: D{loop} {arm}')
+                    if self.order_cross and f'ORDER VERIFIED D{loop} {order}' not in out.splitlines():
+                        raise RuntimeError(f'Order crossover missing receipt: D{loop} {order}')
                 return
             except Exception:
                 try:

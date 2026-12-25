@@ -14,6 +14,8 @@ param(
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
     [ValidateSet('Base','BranchFetch','DataRefill','Stall4','BackendSplit')][string]$counterArm,
+    [ValidateSet('A','B')][string]$orderArm,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$orderHost,
     [ValidateSet('Stall4','BackendSplit')][string]$stallProfile = 'Stall4',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$stallHost,
     [guid]$runId
@@ -27,6 +29,10 @@ if (($counterArm -in 'Stall4','BackendSplit' -and !$stallHost) -or
     ($stallHost -and $counterArm -notin 'Base',$stallProfile) -or
     ($PSBoundParameters.ContainsKey('stallProfile') -and !$stallHost)) {
     throw ' ERROR - Stall counter qualification requires a matching profile and designated DUT'
+}
+if (($orderArm -or $orderHost) -and (!$orderArm -or [Environment]::MachineName -ne $orderHost -or
+        $counterArm -ne 'Base' -or $stallHost -or $loop -gt 4 -or $orderArm -cne 'ABBA'.Substring($loop - 1, 1))) {
+    throw ' ERROR - Unexpected order crossover device or round'
 }
 $scriptDrive = Split-Path -Qualifier $PSScriptRoot
 $data = "$scriptDrive\hobl_data"

@@ -12,7 +12,7 @@ class VolumePrepTests(unittest.TestCase):
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
                       trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0',
-                      stall4_q0='0', backendsplit_q0='0', dut_name='TEST-N1X')
+                      stall4_q0='0', backendsplit_q0='0', order_cross='0', dut_name='TEST-N1X')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -215,6 +215,48 @@ class VolumePrepTests(unittest.TestCase):
                 s.runTest()
             self.assertEqual(len(out), s._call.call_count)
             s._copy_data_from_remote.assert_called_once_with(s.result_dir)
+
+    def _order(self, **overrides):
+        return self._branchfetch(**{**dict(branchfetch_q0='0', loops='4', order_cross='1'), **overrides})
+
+    def test_order_abba_four_base_diagnostics(self):
+        s = self._order()
+        s.setUp()
+        uploaded = {c.args[0].split('\\')[-1] for c in s._upload.call_args_list}
+        self.assertEqual({f for f in uploaded if f.endswith('.wprp')}, {'petclinic_arm64_concurrency.wprp'})
+        self.assertTrue({'PetClinicOrder.java', 'petclinic_order.tsv', 'StallCounters.ps1', 'PetClinicEvidence.java'} <= uploaded)
+        s._call = Mock(side_effect=[f'FOREGROUND VALID loop={n}\nCOUNTERS COMPLETE D{n} Base\nORDER VERIFIED D{n} {arm}'
+                                    for n, arm in enumerate('ABBA', 1)])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 4)
+        for call, arm in zip(s._call.call_args_list, 'ABBA'):
+            self.assertIn(f'-counterArm Base -orderArm {arm} -orderHost TEST-N1X ', call.args[0][1])
+            self.assertNotIn('-stallHost', call.args[0][1])
+
+    def test_order_no_retry_or_prep(self):
+        s = self._order()
+        s._check_remote_file_exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'prepared ReFS'):
+            s.setUp()
+        s._upload.assert_not_called()
+        s = self._order()
+        s.setUp()
+        s._call = Mock(return_value='FOREGROUND VALID loop=1\nCOUNTERS COMPLETE D1 Base\nORDER VERIFIED D1 B')
+        with self.assertRaisesRegex(RuntimeError, 'Order crossover missing receipt'):
+            s.runTest()
+        s._call.assert_called_once()
+        s._copy_data_from_remote.assert_called_once_with(s.result_dir)
+
+    def test_order_rejects_other_work(self):
+        for kw in [dict(loops='2'), dict(order_cross='2'), dict(attempts='2'), dict(iterations='2'),
+                   dict(arm4a='0'), dict(paired_pmu='0'), dict(stall4_q0='1'), dict(backendsplit_q0='1'),
+                   dict(branchfetch_q0='1'), dict(datarefill_q0='1'), dict(dut_name=''), dict(h1='score'),
+                   dict(thread_pin='19:0x7FFFF'), dict(workspace_drive='E'), dict(recover_22440='1')]:
+            s = self._order(**kw)
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                s.setUp()
+            s._upload.assert_not_called()
+            s._call.assert_not_called()
 
     def _backend_split(self, **overrides):
         return self._branchfetch(**{**dict(branchfetch_q0='0', backendsplit_q0='1'), **overrides})

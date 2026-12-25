@@ -14,6 +14,8 @@ param(
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
     [ValidateSet('Base','BranchFetch','DataRefill','Stall4','BackendSplit')][string]$counterArm,
+    [ValidateSet('A','B')][string]$orderArm,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$orderHost,
     [ValidateSet('Stall4','BackendSplit')][string]$stallProfile = 'Stall4',
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,14}$')][string]$stallHost,
     [object]$foregroundMonitor
@@ -24,7 +26,7 @@ if ($pairedPmu -and !($pairedRound -and $traceRun)) {
 }
 if ($counterArm -and (!$pairedPmu -or $h1Anchor -or $threadPin -or $affinityMask -or
         $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS' -or
-        ($counterArm -eq 'Base' -and $pairedRound -ne 1) -or
+        ($counterArm -eq 'Base' -and !$orderArm -and $pairedRound -ne 1) -or
         ($counterArm -ne 'Base' -and $pairedRound -ne 2))) {
     throw ' ERROR - Expected D1 Base, D2 extended profile, no H1 or placement overrides'
 }
@@ -32,6 +34,11 @@ if (($counterArm -in 'Stall4','BackendSplit' -and !$stallHost) -or
     ($stallHost -and $counterArm -notin 'Base',$stallProfile) -or
     ($PSBoundParameters.ContainsKey('stallProfile') -and !$stallHost)) {
     throw ' ERROR - Unexpected stall profile or missing DUT'
+}
+if (($orderArm -or $orderHost) -and (!$orderArm -or [Environment]::MachineName -ne $orderHost -or
+        $counterArm -ne 'Base' -or $stallHost -or $pairedRound -notin 1,2,3,4 -or
+        $orderArm -cne 'ABBA'.Substring($pairedRound - 1, 1))) {
+    throw ' ERROR - Unexpected order crossover device or round'
 }
 if ($affinityMask -and $threadPin) {
     Write-Host " ERROR - affinityMask and threadPin are mutually exclusive" -ForegroundColor Red
@@ -92,7 +99,7 @@ function Write-RunPhaseMarker {
 
 if ($pairedRound) {
     $ErrorActionPreference = 'Stop'
-    if (!$foregroundMonitor -or ($traceRun -and $pairedRound -notin 1, 2)) {
+    if (!$foregroundMonitor -or ($traceRun -and !$orderArm -and $pairedRound -notin 1, 2)) {
         throw ' ERROR - Paired runs require foreground monitoring and diagnostic loop 1 or 2'
     }
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
@@ -264,6 +271,20 @@ if ($stallHost) {
     $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source
     $stallSpec = Initialize-StallQualification $stallHost "$PSScriptRoot\Cpi${stallProfile}.wprp" $stallProfile
 }
+$orderOptions = @()
+if ($orderArm) {
+    . "$PSScriptRoot\StallCounters.ps1"
+    $platformInfo = Get-StallPlatform
+    Assert-StallProcessors $platformInfo.Cpus
+    if ($platformInfo.Arch -ne 'ARM64' -or $platformInfo.Count -ne 20) { throw ' ERROR - Expected native N1X' }
+    if ((git rev-parse HEAD) -cne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Unexpected application revision' }
+    git diff --quiet HEAD --
+    if ($LASTEXITCODE) { throw ' ERROR - Unexpected application changes' }
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" --prepare-order $pairedDir $orderArm $repo $PSScriptRoot
+    if ($LASTEXITCODE) { throw ' ERROR - Failed to prepare suite order' }
+    $orderOptions = @("-Dmaven.test.additionalClasspath=$pairedDir\order-classes",
+                      '-Djunit.jupiter.testclass.order.default=hobl.order.PetClinicOrder', "-Dhobl.petclinic.sequence=$orderArm")
+}
 if ($foregroundMonitor) { $foregroundMonitor.Start() }
 "-- spring_petclinic clean started" | log
 $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuffix.ToLower()).log"
@@ -335,6 +356,7 @@ if ($threadPin) {
 $recordEtl = $pairedRound -and $traceRun
 if ($recordEtl) {
     if (!$stallHost) { $wpr = (Get-Command wpr.exe -CommandType Application | Select-Object -First 1).Source }
+    if ($orderArm -and $wpr -ne $platformInfo.Inbox) { throw ' ERROR - Expected inbox WPR' }
     $extended = $counterArm -in 'BranchFetch','DataRefill','Stall4','BackendSplit'
     $profileFile = if ($extended) { "Cpi${counterArm}.wprp" } else { 'petclinic_arm64_concurrency.wprp' }
     $profile = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $profileFile)).FullName
@@ -467,7 +489,7 @@ try {
     $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
     "-- Maven test output: $mavenTestLog" | log
     $testDuration = Measure-Command {
-        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" test *> $mavenTestLog
+        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" @orderOptions test *> $mavenTestLog
     }
     if ($LASTEXITCODE -ne 0) {
         " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
@@ -553,8 +575,14 @@ if ($pairedRound) {
     # The POM runs report at prepare-package, before the separate test JVM writes jacoco.exec.
     .\mvnw.cmd -o "-Dmaven.repo.local=$repo" 'org.jacoco:jacoco-maven-plugin:0.8.16:report' *> "$pairedDir\jacoco-report.log"
     if ($LASTEXITCODE) { throw " ERROR - Failed to generate offline coverage in $pairedDir" }
-    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" $pairedDir "$buildTime" "$testTime" 2>&1 | log
+    $evidenceArgs = @($pairedDir, "$buildTime", "$testTime")
+    if ($orderArm) { $evidenceArgs += $orderArm }
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" @evidenceArgs 2>&1 | log
     if ($LASTEXITCODE) { throw " ERROR - Invalid paired evidence in $pairedDir" }
+    if ($orderArm) {
+        if (!(Test-Path -LiteralPath "$pairedDir\order-verified.txt")) { throw ' ERROR - Missing order proof' }
+        Write-Host "ORDER VERIFIED $label $orderArm"
+    }
 }
 
 # ============================================================================

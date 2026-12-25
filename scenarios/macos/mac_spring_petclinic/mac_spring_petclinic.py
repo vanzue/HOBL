@@ -25,6 +25,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'pmu_inventory', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'bridge4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'bridge4_switch_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'order_cross', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -49,6 +50,15 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('bridge4_q0 and bridge4_switch_q0 are mutually exclusive 0/1 flags')
         self.bridge4_switch = switch == '1'
         self.bridge4 = bridge == '1' or self.bridge4_switch
+        order = Params.get(self.module, 'order_cross')
+        if order not in ('0', '1'):
+            raise ValueError('order_cross must be 0 or 1')
+        self.order_cross = order == '1'
+        if self.order_cross and (self.platform.lower() != 'macos' or self.loops != '4' or self.pmu_inventory
+                                 or self.bridge4 or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
+                                 or Params.get('global', 'config_check') != '0'
+                                 or Params.get('global', 'tools').split() != ['run_report']):
+            raise ValueError('Order crossover requires four standalone guided Mac diagnostics')
         if self.bridge4 and (self.platform.lower() != 'macos' or self.loops != '1' or self.pmu_inventory
                              or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
                              or Params.get('global', 'config_check') != '0'
@@ -71,7 +81,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('H1 requires paired diagnostic collection after qualification or five scoring rounds')
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             tools = set(Params.get('global', 'tools').split())
             if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
@@ -82,6 +92,8 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
 
         # Test if already set up
         if self.checkPrepStatus([self.module + self.prep_version]):
+            if self.order_cross:
+                raise RuntimeError('Order crossover requires cached prep; no online prep or extra run')
             if self.bridge4:
                 raise RuntimeError('Bridge4 requires the prepared PetClinic checkout; no online prep or extra run')
             logging.info("Preparing for first use.")
@@ -105,6 +117,9 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if self.concurrency_trace:
                 files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java'),
                               r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
+            if self.order_cross:
+                files.extend(fr'scenarios\common\petclinic_trace\{name}' for name in
+                             ('PetClinicOrder.java', 'petclinic_order.tsv'))
             if self.bridge4:
                 files.append(os.path.join(source, 'petclinic_bridge4.py'))
             if self.bridge4_switch:
@@ -128,6 +143,23 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if not isinstance(output, str) or 'PMU INVENTORY COMPLETE' not in output.splitlines():
                 raise RuntimeError('Missing Mac PMU inventory receipt')
             return
+        if self.order_cross:
+            try:
+                for loop, order in enumerate('BAAB', 1):
+                    label = f'D{loop}'
+                    logging.info('Order crossover %s: %s', label, order)
+                    cmd = ['zsh', f'{self.target}/{self.module}_run.sh {label} order-{order}']
+                    out = self._call(cmd, timeout=3600, fail_on_exception=False)
+                    required = {f'PAIRED VALID {label}', f'ORDER VERIFIED {label} {order}'}
+                    if not isinstance(out, str) or not required <= set(out.splitlines()):
+                        raise RuntimeError(f'Order crossover missing receipt: {label} {order}')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('Order crossover partial results copy failed')
+                raise
         if self.bridge4:
             try:
                 cmd = ['zsh', f'{self.target}/{self.module}_run.sh D1 bridge4']

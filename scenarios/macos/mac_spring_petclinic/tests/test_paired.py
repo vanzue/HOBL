@@ -18,7 +18,7 @@ spec.loader.exec_module(counters)
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
-                      pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', config_check='1',
+                      pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', order_cross='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -34,6 +34,47 @@ class PairedMacTests(unittest.TestCase):
         s._upload = Mock()
         s._call = Mock()
         return s
+
+    def ordered(self, **overrides):
+        options = dict(order_cross='1', loops='4', config_check='0', tools='run_report', concurrency_trace='1')
+        return self.scenario(**{**options, **overrides})
+
+    def test_order_baab_four_guided_only(self):
+        s = self.ordered()
+        s.setUp()
+        files = {PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list}
+        self.assertTrue({'PetClinicOrder.java', 'petclinic_order.tsv', 'PetClinicGate.java', 'petclinic_counters.py'} <= files)
+        self.assertFalse({'petclinic_bridge4.py', 'petclinic_switch.py', 'h1_mac.py'} & files)
+        s._call.side_effect = [f'ORDER VERIFIED D{n} {v}\nPAIRED VALID D{n}' for n, v in enumerate('BAAB', 1)]
+        s.runTest()
+        self.assertEqual([c.args[0][1].split()[-2:] for c in s._call.call_args_list],
+                         [[f'D{n}', f'order-{v}'] for n, v in enumerate('BAAB', 1)])
+
+    def test_order_stops_on_wrong_receipt_or_uncached(self):
+        s = self.ordered()
+        s.checkPrepStatus.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
+        s = self.ordered()
+        s.setUp()
+        s._copy_data_from_remote = Mock()
+        s.result_dir = 'test'
+        s._call.return_value = 'ORDER VERIFIED D1 A\nPAIRED VALID D1'
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        s._call.assert_called_once()
+        s._copy_data_from_remote.assert_called_once_with(s.result_dir)
+
+    def test_order_refuses_different_scope(self):
+        for kw in [dict(order_cross='2'), dict(loops='1'), dict(h1='qualify'), dict(pmu_inventory='1'),
+                   dict(bridge4_q0='1'), dict(bridge4_switch_q0='1'), dict(concurrency_trace='0'), dict(config_check='1'),
+                   dict(platform='windows'), dict(tools='auto_recharge'), dict(iterations='2'), dict(attempts='2')]:
+            s = self.ordered(**kw)
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                s.setUp()
+            s._upload.assert_not_called()
+            s._call.assert_not_called()
 
     def test_switch_only_one_macos_diagnostic(self):
         opts = dict(bridge4_switch_q0='1', loops='1', config_check='0', tools='run_report', concurrency_trace='1')

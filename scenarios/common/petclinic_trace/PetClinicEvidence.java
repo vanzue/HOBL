@@ -1,8 +1,12 @@
 // Copyright (c) Microsoft. All rights reserved.
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import javax.tools.ToolProvider;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -34,13 +38,70 @@ public class PetClinicEvidence {
         return Files.readString(path).replaceAll("\u001b\\[[;\\d]*m", "");
     }
 
-    private static void recordings(Path dir) throws Exception {
+    private static String digest(Path file) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+    }
+
+    private static void validateArm(Path dir, String arm) {
+        boolean mac = System.getProperty("os.name").startsWith("Mac");
+        String name = dir.getFileName().toString();
+        require(name.matches("paired-D[1-4]"), "Invalid order diagnostic label");
+        int index = name.charAt(name.length() - 1) - '1';
+        require(arm.equals((mac ? "BAAB" : "ABBA").substring(index, index + 1)), "Invalid order arm");
+    }
+
+    // The external helper is built before clean, outside both recorders and the application checkout.
+    private static void prepareOrder(Path dir, String arm, Path repo, Path resources) throws Exception {
+        validateArm(dir, arm);
+        Path api = repo.resolve("org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar");
+        Path guard = repo.resolve("org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar");
+        require(digest(api).equals("555d6cf20fa1710884dd01b86cc5785397ba73e21ada2d4b784f5f1a14dcafc4")
+                && digest(guard).equals("b509448ac506d607319f182537f0b35d71007582ec741832a1f111e5b5b70b38"), "Unexpected Jupiter toolchain");
+        Path out = Files.createDirectory(dir.resolve("order-classes"));
+        var table = Files.readString(resources.resolve("petclinic_order.tsv")).replace("\r\n", "\n");
+        var tableFile = Files.writeString(out.resolve("petclinic_order.tsv"), table);
+        require(digest(tableFile).equals("8e1148850c3b8e0f46c666d03078940d60230ba472a67aeced84a39621bb66a8"), "Invalid order table");
+        int rc = ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "17", "-proc:none",
+                "-cp", api + File.pathSeparator + guard, "-d", out.toString(), resources.resolve("PetClinicOrder.java").toString());
+        require(rc == 0, "Failed to compile suite controller");
+        write(dir.resolve("order-intent.txt"), List.of(arm, digest(out.resolve("hobl/order/PetClinicOrder.class")), digest(tableFile)));
+    }
+
+    private static void verifyOrder(Path dir, String arm, String test, long forkPid) throws Exception {
+        validateArm(dir, arm);
+        boolean a = arm.equals("A");
+        String suiteHash = a ? "8f5b8e17f795afc1aae71eb59c581ced21678ad58f76dc73aa3be06371f49f46"
+                             : "6ce08a7d662d313067c3e936c9ec40c4ef3674729984c89891a9d442810253d0";
+        String testHash = a ? "edd4736da25521c978989f726d047866c593e580bd32b249b288e54ee7e2906a"
+                            : "2bd90d24f9bb4d62b3eb447fe0cc53dc1ee5730efbad4e5b557e29ae07192980";
+        require(suiteHash.equals(digest(dir.resolve("suite-order.txt"))) && testHash.equals(digest(dir.resolve("test-order.tsv"))),
+                "Unexpected top-level order, intra-suite order, case or result");
+        // Discovery and execution may each invoke the hook. They must all refer to this exact fork.
+        var markers = test.lines().filter(line -> line.contains("HOBL SUITE ORDER ")).toList();
+        String marker = "HOBL SUITE ORDER " + arm + " pid=" + forkPid + " suites=18";
+        require(!markers.isEmpty() && markers.stream().allMatch(line -> line.strip().equals(marker)), "Missing or mixed order markers");
+        require(test.lines().filter(line -> line.matches(".* Started \\w+ in [\\d.]+ seconds .*process running for .*" )).count() == 9,
+                "Expected nine Spring application starts");
+        Path out = dir.resolve("order-classes");
+        var expected = List.of(arm, digest(out.resolve("hobl/order/PetClinicOrder.class")), digest(out.resolve("petclinic_order.tsv")));
+        require(Files.readAllLines(dir.resolve("order-intent.txt")).equals(expected), "Order helper changed during test");
+        // Delete only the two just-verified generated files in the new per-round results directory.
+        Files.delete(out.resolve("hobl/order/PetClinicOrder.class"));
+        Files.delete(out.resolve("petclinic_order.tsv"));
+        Files.delete(out.resolve("hobl/order"));
+        Files.delete(out.resolve("hobl"));
+        Files.delete(out);
+        write(dir.resolve("order-verified.txt"), List.of(arm, String.valueOf(forkPid), String.valueOf(markers.size()), suiteHash, testHash));
+    }
+
+    private static long recordings(Path dir, boolean ordered) throws Exception {
+        long forkPid = 0;
         var roles = new HashSet<String>();
         var rows = new ArrayList<>(List.of("role\tpid\tjava_tid\tjfr_os_tid\tclass_loads\tjavac_windows\tfile"));
         try (var files = Files.newDirectoryStream(dir, "*.jfr")) {
             for (var file : files) {
                 String role = null;
-                long pid = 0, tid = 0, osTid = 0, loads = 0, javac = 0;
+                long pid = 0, tid = 0, osTid = 0, loads = 0, javac = 0, hooks = 0;
                 try (var recording = new RecordingFile(file)) {
                     while (recording.hasMoreEvents()) {
                         var event = recording.readEvent();
@@ -59,6 +120,7 @@ public class PetClinicEvidence {
                             }
                             case "jdk.ClassLoad" -> {
                                 loads++;
+                                if (ordered && event.getClass("loadedClass").getName().equals("hobl.order.PetClinicOrder")) hooks++;
                                 var thread = event.getThread();
                                 if (thread != null && "main".equals(thread.getJavaName())) {
                                     tid = thread.getJavaThreadId();
@@ -74,7 +136,12 @@ public class PetClinicEvidence {
                     }
                 }
                 // Byte Buddy also starts a Java helper; it cannot substitute for the test fork.
+                if (ordered) {
+                    require((hooks > 0) == "fork".equals(role), "Unexpected suite hook load in " + file);
+                    require(Files.size(dir.resolve(file.getFileName().toString().replace(".jfr", ".log"))) > 0, "Missing GC log");
+                }
                 if (role == null) continue;
+                if (role.equals("fork")) forkPid = pid;
                 require(roles.add(role) && tid > 0 && osTid > 0 && pid > 0, "Incomplete or duplicate JFR: " + file);
                 if (role.equals("package")) require(javac > 0, "Missing javac time window in " + file);
                 if (System.getProperty("os.name").startsWith("Mac") && !role.equals("test")) {
@@ -86,9 +153,15 @@ public class PetClinicEvidence {
         }
         require(roles.equals(Set.of("package", "test", "fork")), "Expected package, test and Surefire JFRs: " + roles);
         write(dir.resolve("jvm-roles.tsv"), rows);
+        return forkPid;
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 5 && args[0].equals("--prepare-order")) {
+            prepareOrder(Path.of(args[1]), args[2], Path.of(args[3]), Path.of(args[4]));
+            return;
+        }
+        require(args.length == 3 || args.length == 4, "Unexpected evidence arguments");
         Path dir = Path.of(args[0]), target = Path.of("target");
         require(Double.parseDouble(args[1]) > 0 && Double.parseDouble(args[2]) > 0, "Invalid phase times");
         var git = new ProcessBuilder("git", "rev-parse", "HEAD").start();
@@ -155,7 +228,12 @@ public class PetClinicEvidence {
         var coverage = parser.parse(dir.resolve("jacoco.xml").toFile());
         require(xpath.evaluateExpression("/report/package/class and /report/counter[@type='LINE' and @covered>0]"
                 + " and /report/counter[@type='BRANCH' and @covered>0]", coverage, Boolean.class), "Empty application coverage");
-        if (Set.of("paired-D1", "paired-D2").contains(dir.getFileName().toString())) recordings(dir);
+        if (args.length == 4) {
+            require(coverage.getElementsByTagName("class").getLength() == 25, "Unexpected application coverage scope");
+            verifyOrder(dir, args[3], test, recordings(dir, true));
+        } else if (Set.of("paired-D1", "paired-D2").contains(dir.getFileName().toString())) {
+            recordings(dir, false);
+        }
         write(dir.resolve("workload.txt"), List.of("revision=" + revision, "runtime=" + System.getProperty("java.runtime.version"),
                 "vendor=" + System.getProperty("java.vendor"), "architecture=" + System.getProperty("os.arch"),
                 "java_home=" + System.getProperty("java.home"), "cases=" + cases.size(), "skipped=" + skipped));

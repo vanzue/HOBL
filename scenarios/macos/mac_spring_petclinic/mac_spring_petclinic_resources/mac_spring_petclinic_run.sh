@@ -7,10 +7,13 @@ METRICS_FILE="$LOG_DIR/mac_spring_petclinic_results.csv"
 LOG_FILE="$LOG_DIR/mac_spring_petclinic_run.log"
 ROUND_LABEL=${1-}
 COUNTER_ARM=${2-}
+ORDER_ARM=
 if [ "$#" -gt 2 ]; then echo ' ERROR - Invalid arguments'; exit 1; fi
 if [ -n "$COUNTER_ARM" ]; then
     case "${ROUND_LABEL}:${COUNTER_ARM}" in
         D1:bridge4|D1:bridge4-switch) ;;
+        D1:order-B|D4:order-B) ORDER_ARM=B ;;
+        D2:order-A|D3:order-A) ORDER_ARM=A ;;
         *) echo ' ERROR - Invalid counter arm'; exit 1 ;;
     esac
 fi
@@ -157,7 +160,7 @@ run_timed() {
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "switch-$phase" "$@"
     elif [ "$COUNTER_ARM" = bridge4 ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "$phase" "$@"
-    elif [ "$ROUND_LABEL" = D1 ]; then
+    elif [ "$ROUND_LABEL" = D1 ] || [ -n "$ORDER_ARM" ]; then
         /usr/bin/python3 "$RESOURCES/petclinic_counters.py" "$ROUND_DIR" "$phase" "$@"
     else
         "$@"
@@ -167,6 +170,7 @@ run_timed() {
 if [ -n "$ROUND_LABEL" ]; then
     case "$ROUND_LABEL" in
         S[1-5]|D1) ;;
+        D[2-4]) [ -n "$ORDER_ARM" ] || exit 1 ;;
         *) log " ERROR - Invalid paired round"; exit 1 ;;
     esac
     if [ -n "${JAVA_TOOL_OPTIONS}${_JAVA_OPTIONS}${JDK_JAVA_OPTIONS}${MAVEN_OPTS}${MAVEN_ARGS}${MAVEN_EXT_CLASS_PATH}" ]; then
@@ -188,12 +192,16 @@ if [ -n "$ROUND_LABEL" ]; then
         # No online prep, checkout changes, alternative agent, or fallback to the guided template.
         if [ -n "${H1_WATCH_DIR-}" ] || [ "$(git rev-parse HEAD)" != 1a87d2987d2cb7bd4247859db286b068cad1c40c ] ||
                 ! git diff --quiet HEAD --; then
-            log ' ERROR - Bridge4 needs the unchanged application without H1'
+            log ' ERROR - Counter or order diagnostic needs the unchanged application without H1'
             exit 1
         fi
         trap 'pmset -g custom > "$ROUND_DIR/power-settings-end.txt"; pmset -g batt > "$ROUND_DIR/power-end.txt"' EXIT
     fi
     save_power before
+    if [ -n "$ORDER_ARM" ]; then
+        [ "$(/usr/sbin/sysctl -n hw.model)" = 'Mac17,9' ] || exit 1
+        "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" --prepare-order "$ROUND_DIR" "$ORDER_ARM" "$BIN_DIR/m2-spring-petclinic" "$RESOURCES" || exit 1
+    fi
 fi
 
 log "-- Cleaning previous build"
@@ -221,7 +229,12 @@ log "-- spring_petclinic tests started"
 
 MAVEN_TEST_LOG="$LOG_DIR/mac_spring_petclinic_maven_test.log"
 log "-- Maven test output: $MAVEN_TEST_LOG"
-run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic test > "$MAVEN_TEST_LOG" 2>&1
+set --
+if [ -n "$ORDER_ARM" ]; then
+    set -- "-Dmaven.test.additionalClasspath=$ROUND_DIR/order-classes" \
+        '-Djunit.jupiter.testclass.order.default=hobl.order.PetClinicOrder' "-Dhobl.petclinic.sequence=$ORDER_ARM"
+fi
+run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic "$@" test > "$MAVEN_TEST_LOG" 2>&1
 check_status "Maven test"
 
 # Parse test phase timing
@@ -236,9 +249,14 @@ if [ -n "$ROUND_LABEL" ]; then
     cp "$MAVEN_TEST_LOG" "$ROUND_DIR/maven-test.log" || exit 1
     ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic org.jacoco:jacoco-maven-plugin:0.8.16:report > "$ROUND_DIR/jacoco-report.log" 2>&1
     check_status "Offline JaCoCo reporting"
-    "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$ROUND_DIR" "$build_real" "$test_real" >> "$LOG_FILE" 2>&1
+    set -- "$ROUND_DIR" "$build_real" "$test_real"
+    if [ -n "$ORDER_ARM" ]; then set -- "$@" "$ORDER_ARM"; fi
+    "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$@" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
-    if [ -n "$COUNTER_ARM" ]; then
+    if [ -n "$ORDER_ARM" ]; then
+        [ -s "$ROUND_DIR/order-verified.txt" ] || exit 1
+        log "ORDER VERIFIED $ROUND_LABEL $ORDER_ARM"
+    elif [ -n "$COUNTER_ARM" ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" check >> "$LOG_FILE" 2>&1
         check_status 'Bridge4 archive check'
         log 'BRIDGE4 ARCHIVED D1'
