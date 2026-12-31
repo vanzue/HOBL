@@ -8,6 +8,11 @@ LOG_FILE="$LOG_DIR/mac_spring_petclinic_run.log"
 ROUND_LABEL=${1-}
 COUNTER_ARM=${2-}
 ORDER_ARM=
+J4_ARM=
+case "$ROUND_LABEL" in
+    Q1) J4_ARM=auto ;;
+    Q2) J4_ARM=j4 ;;
+esac
 if [ "$#" -gt 2 ]; then echo ' ERROR - Invalid arguments'; exit 1; fi
 if [ -n "$COUNTER_ARM" ]; then
     case "${ROUND_LABEL}:${COUNTER_ARM}" in
@@ -156,7 +161,13 @@ save_power() {
 run_timed() {
     local phase="$1"
     shift
-    if [ "$COUNTER_ARM" = bridge4-switch ]; then
+    if [ -n "$J4_ARM" ]; then
+        # Scope the recording and the one optional flag to this Maven invocation and its fork.
+        local opts="-XX:StartFlightRecording=settings=$RESOURCES/concurrency.jfc,filename=$ROUND_DIR/$phase-%p.jfr,dumponexit=true,paired=true -Xlog:jfr+startup=off"
+        opts="$opts -Xlog:gc+init,gc+task,safepoint:file=$ROUND_DIR/$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
+        if [ "$J4_ARM" = j4 ]; then opts="$opts -XX:CICompilerCount=4"; fi
+        JAVA_TOOL_OPTIONS="$opts" "$@"
+    elif [ "$COUNTER_ARM" = bridge4-switch ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "switch-$phase" "$@"
     elif [ "$COUNTER_ARM" = bridge4 ]; then
         /usr/bin/python3 -B "$RESOURCES/petclinic_bridge4.py" "$ROUND_DIR" "$phase" "$@"
@@ -169,7 +180,7 @@ run_timed() {
 
 if [ -n "$ROUND_LABEL" ]; then
     case "$ROUND_LABEL" in
-        S[1-5]|D1) ;;
+        S[1-5]|D1|Q1|Q2) ;;
         D[2-4]) [ -n "$ORDER_ARM" ] || exit 1 ;;
         *) log " ERROR - Invalid paired round"; exit 1 ;;
     esac
@@ -197,6 +208,11 @@ if [ -n "$ROUND_LABEL" ]; then
         fi
         trap 'pmset -g custom > "$ROUND_DIR/power-settings-end.txt"; pmset -g batt > "$ROUND_DIR/power-end.txt"' EXIT
     fi
+    if [ -n "$J4_ARM" ]; then
+        [ -s "$RESOURCES/concurrency.jfc" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
+        [ "$(git rev-parse HEAD)" = 1a87d2987d2cb7bd4247859db286b068cad1c40c ] && git diff --quiet HEAD -- || exit 1
+        [ "$J4_ARM" = auto ] || [ -s "$LOG_DIR/paired-Q1/j4-verified.txt" ] || exit 1
+    fi
     save_power before
     if [ -n "$ORDER_ARM" ]; then
         [ "$(/usr/sbin/sysctl -n hw.model)" = 'Mac17,9' ] || exit 1
@@ -210,7 +226,7 @@ log "-- Cleaning previous build"
 # buffer and is lost on RPC timeout.
 MAVEN_CLEAN_LOG="$LOG_DIR/mac_spring_petclinic_maven_clean.log"
 log "-- Maven clean output: $MAVEN_CLEAN_LOG"
-./mvnw ${ROUND_LABEL:+-V} -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
+./mvnw ${ROUND_LABEL:+-V} ${J4_ARM:+-o} -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
 check_status "Maven clean"
 
 log "-- spring_petclinic build started"
@@ -244,6 +260,10 @@ log "-- spring_petclinic tests completed"
 
 if [ -n "$ROUND_LABEL" ]; then
     save_power after
+    if [ -n "$J4_ARM" ]; then
+        pmset -g custom > "$ROUND_DIR/power-settings-end.txt" || exit 1
+        cmp -s "$ROUND_DIR/power-settings.txt" "$ROUND_DIR/power-settings-end.txt" || exit 1
+    fi
     cp "$MAVEN_CLEAN_LOG" "$ROUND_DIR/maven-clean.log" || exit 1
     cp "$MAVEN_BUILD_LOG" "$ROUND_DIR/maven-package.log" || exit 1
     cp "$MAVEN_TEST_LOG" "$ROUND_DIR/maven-test.log" || exit 1
@@ -253,7 +273,10 @@ if [ -n "$ROUND_LABEL" ]; then
     if [ -n "$ORDER_ARM" ]; then set -- "$@" "$ORDER_ARM"; fi
     "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$@" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
-    if [ -n "$ORDER_ARM" ]; then
+    if [ -n "$J4_ARM" ]; then
+        [ -s "$ROUND_DIR/j4-verified.txt" ] || exit 1
+        log "J4 VERIFIED $ROUND_LABEL $J4_ARM"
+    elif [ -n "$ORDER_ARM" ]; then
         [ -s "$ROUND_DIR/order-verified.txt" ] || exit 1
         log "ORDER VERIFIED $ROUND_LABEL $ORDER_ARM"
     elif [ -n "$COUNTER_ARM" ]; then

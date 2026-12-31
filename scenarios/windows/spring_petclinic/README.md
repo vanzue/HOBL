@@ -108,6 +108,20 @@ and their `.counters.xml.gz` exports on Mac. Never average D1
 into the scores or treat attachment waits as workload time. Check actual
 per-window counter coverage before attributing time to CPI or frequency.
 
+### Compiler count qualification (both platforms, opt-in, not scored)
+
+With cached prep, one iteration/attempt and paired AC, use `j4_q0=1 loops=2
+concurrency_trace=0` under the respective scenario prefix. Use the prepared
+D: ReFS foreground Arm 4a setup on Windows, with `global:trace_filemode=0`
+and `paired_pmu=0`. Do not combine with pins, ordering, H1 or counters.
+`paired-Q1` uses automatic compilation; `paired-Q2` adds only
+`-XX:CICompilerCount=4` for package and test (inherited by Surefire).
+Both use the same JFR settings without WPR or Instruments. Clean and report
+are offline and outside the change. Check `j4-activity.tsv` (configured limit,
+successful C1/C2 compilations and distinct worker IDs, **not** concurrency),
+`j4-config.tsv`, `discovery-order.txt` and `j4-verified.txt` in both folders.
+Do not include Q1/Q2 in a five-round score.
+
 ### Full Arm 4a policy (Windows ARM64, opt-in)
 
 Use the paired Windows settings above, including Best Performance, a foreground

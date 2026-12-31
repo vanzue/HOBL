@@ -10,6 +10,7 @@ param(
     [ValidateSet(0, 1)][int]$pairedAC = 0,
     [ValidateSet(0, 1)][int]$concurrencyTrace = 0,
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
+    [ValidateSet(0, 1)][int]$j4Q0 = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
@@ -22,6 +23,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($j4Q0 -and (!$pairedAC -or $loop -notin 1,2 -or $concurrencyTrace -or $pairedPmu -or $h1 -or
+        $threadPin -or $affinityMask -or $counterArm -or $orderArm -or $stallHost -or
+        $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
+    throw ' ERROR - Expected standalone J4 qualification on prepared ReFS with JFR only'
+}
 if ($counterArm -and ($h1 -or !$pairedAC -or !$concurrencyTrace -or !$pairedPmu -or $threadPin -or $affinityMask)) {
     throw ' ERROR - Counter qualification requires a standalone paired diagnostic'
 }

@@ -12,7 +12,7 @@ class VolumePrepTests(unittest.TestCase):
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
                       trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0',
-                      stall4_q0='0', backendsplit_q0='0', order_cross='0', dut_name='TEST-N1X')
+                      stall4_q0='0', backendsplit_q0='0', order_cross='0', j4_q0='0', dut_name='TEST-N1X')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -161,6 +161,48 @@ class VolumePrepTests(unittest.TestCase):
         self.assertNotIn('-concurrencyTrace', warm)
         self.assertNotIn('-pairedPmu', warm)
         self.assertIn('-concurrencyTrace 1 -pairedPmu 1', measured)
+
+    def _j4(self, **overrides):
+        base = dict(j4_q0='1', workspace_drive='D', loops='2', arm4a='1', trace_filemode='0')
+        return self._paired(**{**base, **overrides})
+
+    def test_j4_qualifies_two_fresh_foreground_jfr_only_rounds(self):
+        s = self._j4()
+        s.setUp()
+        names = {t.args[0].split('\\')[-1] for t in s._upload.call_args_list}
+        self.assertEqual(names, {'spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1',
+                                 'PetClinicForeground.cs', 'spring_petclinic_volume.ps1',
+                                 'PetClinicEvidence.java', 'concurrency.jfc'})
+        s._call = Mock(side_effect=['FOREGROUND VALID loop=1\nJ4 VERIFIED Q1 auto',
+                                    'FOREGROUND VALID loop=2\nJ4 VERIFIED Q2 j4'])
+        s.runTest()
+        self.assertEqual(s._call.call_count, 2)
+        for loop, call in enumerate(s._call.call_args_list, 1):
+            command = call.args[0][1]
+            self.assertIn(f'-loop {loop} -pairedAC 1 -j4Q0 1 ', command)
+            self.assertNotIn('-pairedPmu', command)
+            self.assertNotIn('-concurrencyTrace', command)
+
+    def test_j4_rejects_extra_work_or_wrong_receipt(self):
+        for bad in (dict(j4_q0='4'), dict(loops='5'), dict(iterations='2'), dict(attempts='2'),
+                    dict(paired_ac='0'), dict(arm4a='0'), dict(concurrency_trace='1'), dict(thread_pin='19:7FFFF'),
+                    dict(order_cross='1'), dict(workspace_drive='E'), dict(h1='score'), dict(recover_22440='1')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                s = self._j4(**bad)
+                s.setUp()
+            s._call.assert_not_called()
+        s = self._j4()
+        s._check_remote_file_exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
+        s = self._j4()
+        s.setUp()
+        s._call = Mock(return_value='FOREGROUND VALID loop=1\nJ4 VERIFIED Q2 j4')
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        s._call.assert_called_once()
+        s._copy_data_from_remote.assert_called_once_with('results')
 
     def _branchfetch(self, **overrides):
         kw = dict(workspace_drive='D', loops='2', arm4a='1', branchfetch_q0='1',

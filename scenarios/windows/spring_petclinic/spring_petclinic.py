@@ -29,6 +29,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'stall4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'backendsplit_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'order_cross', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'j4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -112,6 +113,16 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if order not in ('0', '1'):
             raise ValueError('order_cross must be 0 or 1')
         self.order_cross = order == '1'
+        j4 = Params.get(self.module, 'j4_q0')
+        if j4 not in ('0', '1'):
+            raise ValueError('j4_q0 must be 0 or 1')
+        self.j4_q0 = j4 == '1'
+        if self.j4_q0 and (self.platform.lower() != 'windows' or not self.paired_ac or self.loops != '2'
+                           or self.concurrency_trace or self.paired_pmu or self.order_cross or self.counter_arm
+                           or self.h1 != 'off' or self.core_freq_unlock or thread_pin or affinity_mask
+                           or arm4a != '1' or drive.rstrip(':').upper() != 'D' or Params.get(ppm, 'recover_22440') != '0'
+                           or Params.get('global', 'trace_filemode') != '0'):
+            raise ValueError('J4 Q0 requires two unpinned D: Arm 4a paired rounds, JFR only')
         if self.order_cross:
             self.order_host = Params.get('global', 'dut_name')
             if (self.platform.lower() != 'windows' or self.loops != '4' or self.counter_arm or self.h1 != 'off'
@@ -154,7 +165,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.j4_q0 and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
@@ -193,6 +204,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             receipt is not None and self.prep_status_enable and
             not self._check_remote_file_exists(receipt, in_exec_path=False)
         )
+        if self.j4_q0 and (needs_prep or not self.prep_status_enable):
+            raise RuntimeError('J4 Q0 requires cached prep and a verified ReFS receipt')
         if (self.stall_arg or self.order_cross) and (needs_prep or not self.prep_status_enable):
             raise RuntimeError(f'{self.counter_arm or "Order crossover"} requires the prepared ReFS checkout; no extra prep run')
         if needs_prep:
@@ -216,7 +229,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
         elif self.foreground:
             # A cached prep can predate the foreground runner and its phase checks.
             files = ['spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs']
-            if self.concurrency_trace:
+            if self.concurrency_trace or self.j4_q0:
                 files.append('concurrency.jfc')
             if self.stall_arg or self.order_cross:
                 files.append('StallCounters.ps1')
@@ -244,7 +257,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     self._upload(fr'scenarios\common\petclinic_trace\{name}', self.target, check_modified=False)
             if self.counter_arm:
                 self._upload(fr'providers\Cpi{self.counter_arm}.wprp', self.target, check_modified=False)
-            if self.counter_arm or self.order_cross:
+            if self.counter_arm or self.order_cross or self.j4_q0:
                 self._upload(fr'scenarios\windows\{self.module}\{self.resources}\spring_petclinic_volume.ps1',
                              self.target, check_modified=False)
             # The diagnostic runner owns one named WPR session, not HOBL's whole-plan collector.
@@ -271,6 +284,23 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, expected_exit_code="0", timeout=900)
             return
         start_time = datetime.now().astimezone().isoformat()
+        if self.j4_q0:
+            try:
+                for loop, arm in enumerate(('auto', 'j4'), 1):
+                    logging.info('J4 qualification Q%d: %s (JFR only, not scored)', loop, arm)
+                    cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
+                           f'-pairedAC 1 -j4Q0 1 -startTime {start_time}{self.drive_arg}')
+                    out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=1800)
+                    required = {f'FOREGROUND VALID loop={loop}', f'J4 VERIFIED Q{loop} {arm}'}
+                    if not isinstance(out, str) or not required <= set(out.splitlines()):
+                        raise RuntimeError(f'J4 Q0 missing receipt: Q{loop} {arm}')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('J4 Q0 partial results copy failed')
+                raise
         if self.counter_arm or self.order_cross:
             try:
                 arms = ('Base',) * 4 if self.order_cross else ('Base', self.counter_arm)

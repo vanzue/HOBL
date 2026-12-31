@@ -26,6 +26,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'bridge4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'bridge4_switch_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'order_cross', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'j4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -54,6 +55,14 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         if order not in ('0', '1'):
             raise ValueError('order_cross must be 0 or 1')
         self.order_cross = order == '1'
+        j4 = Params.get(self.module, 'j4_q0')
+        if j4 not in ('0', '1'):
+            raise ValueError('j4_q0 must be 0 or 1')
+        self.j4_q0 = j4 == '1'
+        if self.j4_q0 and (self.platform.lower() != 'macos' or self.loops != '2' or not self.paired_ac
+                           or self.concurrency_trace or self.order_cross or self.pmu_inventory
+                           or self.bridge4 or self.mode != 'off'):
+            raise ValueError('J4 Q0 requires two standalone paired Mac rounds, JFR only')
         if self.order_cross and (self.platform.lower() != 'macos' or self.loops != '4' or self.pmu_inventory
                                  or self.bridge4 or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
                                  or Params.get('global', 'config_check') != '0'
@@ -81,7 +90,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('H1 requires paired diagnostic collection after qualification or five scoring rounds')
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.j4_q0 and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             tools = set(Params.get('global', 'tools').split())
             if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
@@ -91,7 +100,11 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         source = os.path.join('scenarios', 'macos', self.module, self.resources)
 
         # Test if already set up
+        if self.j4_q0 and not self.prep_status_enable:
+            raise RuntimeError('J4 Q0 requires cached prep checks')
         if self.checkPrepStatus([self.module + self.prep_version]):
+            if self.j4_q0:
+                raise RuntimeError('J4 Q0 requires cached prep; no additional online run')
             if self.order_cross:
                 raise RuntimeError('Order crossover requires cached prep; no online prep or extra run')
             if self.bridge4:
@@ -114,9 +127,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             # Upload files individually: replacing the resources directory deletes the prepared JDK.
             files = [os.path.join(source, f'{self.module}_run.sh'),
                      r'scenarios\common\petclinic_trace\PetClinicEvidence.java']
+            if self.concurrency_trace or self.j4_q0:
+                files.append(r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc')
             if self.concurrency_trace:
-                files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java'),
-                              r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc'])
+                files.extend([os.path.join(source, 'petclinic_counters.py'), os.path.join(source, 'PetClinicGate.java')])
             if self.order_cross:
                 files.extend(fr'scenarios\common\petclinic_trace\{name}' for name in
                              ('PetClinicOrder.java', 'petclinic_order.tsv'))
@@ -143,6 +157,22 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if not isinstance(output, str) or 'PMU INVENTORY COMPLETE' not in output.splitlines():
                 raise RuntimeError('Missing Mac PMU inventory receipt')
             return
+        if self.j4_q0:
+            try:
+                for loop, arm in enumerate(('auto', 'j4'), 1):
+                    logging.info('J4 qualification Q%d: %s (JFR only, not scored)', loop, arm)
+                    cmd = ['zsh', f'{self.target}/{self.module}_run.sh Q{loop}']
+                    out = self._call(cmd, timeout=1800, fail_on_exception=False)
+                    required = {f'PAIRED VALID Q{loop}', f'J4 VERIFIED Q{loop} {arm}'}
+                    if not isinstance(out, str) or not required <= set(out.splitlines()):
+                        raise RuntimeError(f'J4 Q0 missing receipt: Q{loop} {arm}')
+                return
+            except Exception:
+                try:
+                    self._copy_data_from_remote(self.result_dir)
+                except Exception:
+                    logging.exception('J4 Q0 partial results copy failed')
+                raise
         if self.order_cross:
             try:
                 for loop, order in enumerate('BAAB', 1):

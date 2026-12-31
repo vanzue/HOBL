@@ -10,6 +10,7 @@ param(
     [ValidatePattern('^[1-9]\d*-[0-9a-f-]{36}$')][string]$traceRun,
     [ValidateRange(0, 5)][int]$pairedRound = 0,
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
+    [ValidateSet(0, 1)][int]$j4Q0 = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
@@ -21,6 +22,10 @@ param(
     [object]$foregroundMonitor
 )
 
+if ($j4Q0 -and ($pairedRound -notin 1,2 -or $traceRun -or $pairedPmu -or $h1Anchor -or $counterArm -or
+        $orderArm -or $stallHost -or $affinityMask -or $threadPin -or $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
+    throw ' ERROR - Expected standalone J4 qualification, JFR only'
+}
 if ($pairedPmu -and !($pairedRound -and $traceRun)) {
     throw ' ERROR - pairedPmu requires a paired diagnostic round'
 }
@@ -105,12 +110,13 @@ if ($pairedRound) {
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
         if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
     }
-    $label = if ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
+    $label = if ($j4Q0) { "Q$pairedRound" } elseif ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
     $pairedDir = Join-Path "$scriptDrive\hobl_data" "paired-$label"
     New-Item -ItemType Directory -Path $pairedDir | Out-Null
 }
 
-if ($traceRun) {
+$captureJvm = $traceRun -or $j4Q0
+if ($captureJvm) {
     if ($pairedRound) {
         $traceDir = $pairedDir
     } else {
@@ -263,6 +269,15 @@ if ($pairedRound) {
     Add-Type -AssemblyName System.Windows.Forms
     Save-PairedPower 'before'
     $cleanOptions = @('-V')
+    if ($j4Q0) {
+        $cleanOptions += '-o'
+        if ((git rev-parse HEAD) -cne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Wrong J4 application revision' }
+        git diff --quiet HEAD --
+        if ($LASTEXITCODE) { throw ' ERROR - Modified J4 application' }
+        if ($pairedRound -eq 2 -and !(Test-Path -LiteralPath "$scriptDrive\hobl_data\paired-Q1\j4-verified.txt" -PathType Leaf)) {
+            throw ' ERROR - Missing J4 automatic control'
+        }
+    }
     $filesystem = [IO.DriveInfo]::new("${workspaceDrive}:\").DriveFormat
     "workspace=$workspace", "filesystem=$filesystem" | Set-Content -LiteralPath "$pairedDir\workspace.txt"
 }
@@ -298,6 +313,11 @@ check($lastexitcode)
 # ============================================================================
 $origJavaToolOptions = $env:JAVA_TOOL_OPTIONS
 $baseOptions = $origJavaToolOptions
+if ($j4Q0) {
+    # Keep both volume properties for the Maven processes and the inherited Surefire environment.
+    $j4Arm = if ($pairedRound -eq 1) { 'auto' } else { 'j4' }
+    if ($j4Arm -eq 'j4') { $baseOptions = "$baseOptions -XX:CICompilerCount=4".Trim() }
+}
 $pinJar = $null
 $pinMainCore = -1
 $pinMainMask = [uint64]0
@@ -458,7 +478,7 @@ try {
         }
     }
     if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('build') }
-    if ($traceRun) { Set-PhaseRecording 'build' }
+    if ($captureJvm) { Set-PhaseRecording 'build' }
     "-- spring_petclinic build started" | log
     Write-RunPhaseMarker "phase.run_prep.end"
     Write-RunPhaseMarker "phase.run_build.start"
@@ -479,7 +499,7 @@ try {
     if ($counterArm) { Confirm-PairedCounters 'between' }
 
     if ($foregroundMonitor) { $foregroundMonitor.EnterPhase('test') }
-    if ($traceRun) { Set-PhaseRecording 'test' }
+    if ($captureJvm) { Set-PhaseRecording 'test' }
     if ($h1Anchor) {
         if (!$traceRun -or !$pairedPmu) { throw 'H1 anchor requires a diagnostic trace' }
         $env:JAVA_TOOL_OPTIONS += " -javaagent:$scriptDrive\hobl_data\h1\watch.jar=$scriptDrive\hobl_data\h1"
@@ -509,7 +529,7 @@ try {
             ("restored=0x{0:X}" -f $restoredAffinity) | Add-Content -LiteralPath "$pairedDir\affinity.txt"
         }
     }
-    if ($traceRun -or $threadPin) { $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions }
+    if ($captureJvm -or $threadPin) { $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions }
     if ($recordEtl) {
         $etl = Join-Path $pairedDir 'petclinic.etl'
         if ($counterArm) { $phaseLog | Set-Content -LiteralPath "$pairedDir\phases.csv" -Encoding utf8 -ErrorAction Continue }
@@ -579,6 +599,10 @@ if ($pairedRound) {
     if ($orderArm) { $evidenceArgs += $orderArm }
     & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" @evidenceArgs 2>&1 | log
     if ($LASTEXITCODE) { throw " ERROR - Invalid paired evidence in $pairedDir" }
+    if ($j4Q0) {
+        if (!(Test-Path -LiteralPath "$pairedDir\j4-verified.txt" -PathType Leaf)) { throw ' ERROR - Missing J4 proof' }
+        Write-Host "J4 VERIFIED $label $j4Arm"
+    }
     if ($orderArm) {
         if (!(Test-Path -LiteralPath "$pairedDir\order-verified.txt")) { throw ' ERROR - Missing order proof' }
         Write-Host "ORDER VERIFIED $label $orderArm"
