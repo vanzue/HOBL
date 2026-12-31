@@ -122,6 +122,18 @@ successful C1/C2 compilations and distinct worker IDs, **not** concurrency),
 `j4-config.tsv`, `discovery-order.txt` and `j4-verified.txt` in both folders.
 Do not include Q1/Q2 in a five-round score.
 
+For a separate **non-scoring order check**, use `j4_order=1 loops=5`
+instead of `j4_q0=1 loops=2`, with the same other requirements. This is
+not the test-suite `order_cross` intervention. Each platform runs exactly
+`paired-R1` through `paired-R5`: default primer, default, four, four,
+default. Keep R1−R2 separate; the two default-minus-four comparisons are
+R2−R3 and R5−R4. Never combine these with scores or Q1/Q2. Each receipt is
+required before the next run. The four JVMs include the Byte Buddy attacher
+for that exact Surefire PID. Check `j4-activity.tsv` for C1 level 2 completions,
+compressed-oop submode (observed, not forced) and target PID. Require the
+same heap sizes, alignment, compression setting, collector, application
+coverage and native test/discovery order across all five runs.
+
 ### Full Arm 4a policy (Windows ARM64, opt-in)
 
 Use the paired Windows settings above, including Best Performance, a foreground

@@ -10,8 +10,8 @@ COUNTER_ARM=${2-}
 ORDER_ARM=
 J4_ARM=
 case "$ROUND_LABEL" in
-    Q1) J4_ARM=auto ;;
-    Q2) J4_ARM=j4 ;;
+    Q1|R1|R2|R5) J4_ARM=auto ;;
+    Q2|R3|R4) J4_ARM=j4 ;;
 esac
 if [ "$#" -gt 2 ]; then echo ' ERROR - Invalid arguments'; exit 1; fi
 if [ -n "$COUNTER_ARM" ]; then
@@ -162,7 +162,7 @@ run_timed() {
     local phase="$1"
     shift
     if [ -n "$J4_ARM" ]; then
-        # Scope the recording and the one optional flag to this Maven invocation and its fork.
+        # Only the timed Maven commands and their children (Surefire and Byte Buddy) inherit this change.
         local opts="-XX:StartFlightRecording=settings=$RESOURCES/concurrency.jfc,filename=$ROUND_DIR/$phase-%p.jfr,dumponexit=true,paired=true -Xlog:jfr+startup=off"
         opts="$opts -Xlog:gc+init,gc+task,safepoint:file=$ROUND_DIR/$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
         if [ "$J4_ARM" = j4 ]; then opts="$opts -XX:CICompilerCount=4"; fi
@@ -180,7 +180,7 @@ run_timed() {
 
 if [ -n "$ROUND_LABEL" ]; then
     case "$ROUND_LABEL" in
-        S[1-5]|D1|Q1|Q2) ;;
+        S[1-5]|D1|Q1|Q2|R[1-5]) ;;
         D[2-4]) [ -n "$ORDER_ARM" ] || exit 1 ;;
         *) log " ERROR - Invalid paired round"; exit 1 ;;
     esac
@@ -211,7 +211,11 @@ if [ -n "$ROUND_LABEL" ]; then
     if [ -n "$J4_ARM" ]; then
         [ -s "$RESOURCES/concurrency.jfc" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
         [ "$(git rev-parse HEAD)" = 1a87d2987d2cb7bd4247859db286b068cad1c40c ] && git diff --quiet HEAD -- || exit 1
-        [ "$J4_ARM" = auto ] || [ -s "$LOG_DIR/paired-Q1/j4-verified.txt" ] || exit 1
+        case "$ROUND_LABEL" in
+            Q2|R[2-5])
+                previous="${ROUND_LABEL%?}$((${ROUND_LABEL#?} - 1))"
+                [ -s "$LOG_DIR/paired-$previous/j4-verified.txt" ] || exit 1 ;;
+        esac
     fi
     save_power before
     if [ -n "$ORDER_ARM" ]; then

@@ -11,6 +11,7 @@ param(
     [ValidateSet(0, 1)][int]$concurrencyTrace = 0,
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidateSet(0, 1)][int]$j4Q0 = 0,
+    [ValidateSet(0, 1)][int]$j4Order = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
@@ -23,7 +24,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($j4Q0 -and (!$pairedAC -or $loop -notin 1,2 -or $concurrencyTrace -or $pairedPmu -or $h1 -or
+if (($j4Q0 -or $j4Order) -and (!$pairedAC -or ($j4Q0 -and ($j4Order -or $loop -gt 2)) -or
+        $loop -gt 5 -or $concurrencyTrace -or $pairedPmu -or $h1 -or
         $threadPin -or $affinityMask -or $counterArm -or $orderArm -or $stallHost -or
         $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
     throw ' ERROR - Expected standalone J4 qualification on prepared ReFS with JFR only'

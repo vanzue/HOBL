@@ -18,7 +18,7 @@ spec.loader.exec_module(counters)
 class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
-                      pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', order_cross='0', j4_q0='0', config_check='1',
+                      pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', order_cross='0', j4_q0='0', j4_order='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -53,6 +53,40 @@ class PairedMacTests(unittest.TestCase):
             s.runTest()
         s._call.assert_called_once()
         s._copy_data_from_remote.assert_called_once_with('result')
+
+    def test_j4_order_primer_ab_ba_and_first_missing_receipt(self):
+        s = self.scenario(j4_order='1')
+        s.setUp()
+        self.assertEqual({PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list},
+                         {'mac_spring_petclinic_run.sh', 'PetClinicEvidence.java', 'concurrency.jfc'})
+        arms = ('auto', 'auto', 'j4', 'j4', 'auto')
+        receipts = [f'J4 VERIFIED R{i} {arm}\nPAIRED VALID R{i}' for i, arm in enumerate(arms, 1)]
+        s._call.side_effect = receipts
+        s.runTest()
+        self.assertEqual([c.args[0] for c in s._call.call_args_list],
+                         [['zsh', f'{s.target}/mac_spring_petclinic_run.sh R{i}'] for i in range(1, 6)])
+        s.result_dir = 'result'
+        s._copy_data_from_remote = Mock()
+        s._call = Mock(side_effect=receipts[:2] + ['PAIRED VALID R3\nJ4 VERIFIED R3 auto'])
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        self.assertEqual(s._call.call_count, 3)
+        s._copy_data_from_remote.assert_called_once_with('result')
+
+    def test_j4_order_rejects_prep_and_mixed_modes(self):
+        for bad in (dict(j4_q0='1'), dict(j4_order='4'), dict(loops='2'), dict(loops='6'), dict(h1='stateq'),
+                    dict(bridge4_q0='1'), dict(paired_ac='0'), dict(concurrency_trace='1'), dict(attempts='2'),
+                    dict(pmu_inventory='1'), dict(order_cross='1'), dict(iterations='2')):
+            s = self.scenario(**{**dict(j4_order='1'), **bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+            s._upload.assert_not_called()
+        s = self.scenario(j4_order='1')
+        s.checkPrepStatus.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
 
     def test_j4_no_online_prep_or_other_modes(self):
         for bad in (dict(j4_q0='2'), dict(loops='5'), dict(platform='windows'), dict(h1='stateq'),

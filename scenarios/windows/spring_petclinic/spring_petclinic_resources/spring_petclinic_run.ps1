@@ -11,6 +11,7 @@ param(
     [ValidateRange(0, 5)][int]$pairedRound = 0,
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidateSet(0, 1)][int]$j4Q0 = 0,
+    [ValidateSet(0, 1)][int]$j4Order = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
@@ -22,7 +23,8 @@ param(
     [object]$foregroundMonitor
 )
 
-if ($j4Q0 -and ($pairedRound -notin 1,2 -or $traceRun -or $pairedPmu -or $h1Anchor -or $counterArm -or
+if (($j4Q0 -or $j4Order) -and (!$pairedRound -or ($j4Q0 -and ($j4Order -or $pairedRound -gt 2)) -or
+        $traceRun -or $pairedPmu -or $h1Anchor -or $counterArm -or
         $orderArm -or $stallHost -or $affinityMask -or $threadPin -or $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
     throw ' ERROR - Expected standalone J4 qualification, JFR only'
 }
@@ -110,12 +112,12 @@ if ($pairedRound) {
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
         if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
     }
-    $label = if ($j4Q0) { "Q$pairedRound" } elseif ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
+    $label = if ($j4Order) { "R$pairedRound" } elseif ($j4Q0) { "Q$pairedRound" } elseif ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
     $pairedDir = Join-Path "$scriptDrive\hobl_data" "paired-$label"
     New-Item -ItemType Directory -Path $pairedDir | Out-Null
 }
 
-$captureJvm = $traceRun -or $j4Q0
+$captureJvm = $traceRun -or $j4Q0 -or $j4Order
 if ($captureJvm) {
     if ($pairedRound) {
         $traceDir = $pairedDir
@@ -269,13 +271,16 @@ if ($pairedRound) {
     Add-Type -AssemblyName System.Windows.Forms
     Save-PairedPower 'before'
     $cleanOptions = @('-V')
-    if ($j4Q0) {
+    if ($j4Q0 -or $j4Order) {
         $cleanOptions += '-o'
         if ((git rev-parse HEAD) -cne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Wrong J4 application revision' }
         git diff --quiet HEAD --
         if ($LASTEXITCODE) { throw ' ERROR - Modified J4 application' }
-        if ($pairedRound -eq 2 -and !(Test-Path -LiteralPath "$scriptDrive\hobl_data\paired-Q1\j4-verified.txt" -PathType Leaf)) {
-            throw ' ERROR - Missing J4 automatic control'
+        if ($pairedRound -gt 1) {
+            $previous = "$($label[0])$($pairedRound - 1)"
+            if (!(Test-Path -LiteralPath "$scriptDrive\hobl_data\paired-$previous\j4-verified.txt" -PathType Leaf)) {
+                throw " ERROR - Missing previous J4 receipt: $previous"
+            }
         }
     }
     $filesystem = [IO.DriveInfo]::new("${workspaceDrive}:\").DriveFormat
@@ -313,9 +318,9 @@ check($lastexitcode)
 # ============================================================================
 $origJavaToolOptions = $env:JAVA_TOOL_OPTIONS
 $baseOptions = $origJavaToolOptions
-if ($j4Q0) {
-    # Keep both volume properties for the Maven processes and the inherited Surefire environment.
-    $j4Arm = if ($pairedRound -eq 1) { 'auto' } else { 'j4' }
+if ($j4Q0 -or $j4Order) {
+    # Only the timed Maven commands and their children (Surefire and Byte Buddy) inherit this change.
+    $j4Arm = if ($label -in 'Q2','R3','R4') { 'j4' } else { 'auto' }
     if ($j4Arm -eq 'j4') { $baseOptions = "$baseOptions -XX:CICompilerCount=4".Trim() }
 }
 $pinJar = $null
@@ -599,7 +604,7 @@ if ($pairedRound) {
     if ($orderArm) { $evidenceArgs += $orderArm }
     & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" @evidenceArgs 2>&1 | log
     if ($LASTEXITCODE) { throw " ERROR - Invalid paired evidence in $pairedDir" }
-    if ($j4Q0) {
+    if ($j4Q0 -or $j4Order) {
         if (!(Test-Path -LiteralPath "$pairedDir\j4-verified.txt" -PathType Leaf)) { throw ' ERROR - Missing J4 proof' }
         Write-Host "J4 VERIFIED $label $j4Arm"
     }

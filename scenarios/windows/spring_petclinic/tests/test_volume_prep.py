@@ -12,7 +12,7 @@ class VolumePrepTests(unittest.TestCase):
         values = dict(platform='Windows', loops='1', foreground='0', workspace_drive='e:', workspace_filesystem='ReFS',
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
                       trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0',
-                      stall4_q0='0', backendsplit_q0='0', order_cross='0', j4_q0='0', dut_name='TEST-N1X')
+                      stall4_q0='0', backendsplit_q0='0', order_cross='0', j4_q0='0', j4_order='0', dut_name='TEST-N1X')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -182,6 +182,38 @@ class VolumePrepTests(unittest.TestCase):
             self.assertIn(f'-loop {loop} -pairedAC 1 -j4Q0 1 ', command)
             self.assertNotIn('-pairedPmu', command)
             self.assertNotIn('-concurrencyTrace', command)
+
+    def test_j4_order_primer_ab_ba_and_first_missing_receipt(self):
+        s = self._j4(j4_q0='0', j4_order='1', loops='5')
+        s.setUp()
+        arms = ('auto', 'auto', 'j4', 'j4', 'auto')
+        receipts = [f'FOREGROUND VALID loop={i}\nJ4 VERIFIED R{i} {arm}' for i, arm in enumerate(arms, 1)]
+        s._call = Mock(side_effect=receipts)
+        s.runTest()
+        self.assertEqual(s._call.call_count, 5)
+        for i, call in enumerate(s._call.call_args_list, 1):
+            self.assertIn(f'-loop {i} -pairedAC 1 -j4Order 1 ', call.args[0][1])
+            self.assertNotIn('-concurrencyTrace', call.args[0][1])
+        s._call = Mock(side_effect=receipts[:3] + ['FOREGROUND VALID loop=4\nJ4 VERIFIED R4 auto'])
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        self.assertEqual(s._call.call_count, 4)
+        s._copy_data_from_remote.assert_called_once_with('results')
+
+    def test_j4_order_requires_standalone_cached_five_rounds(self):
+        settings = dict(j4_q0='0', j4_order='1', loops='5')
+        for bad in (dict(j4_q0='1'), dict(j4_order='2'), dict(loops='2'), dict(loops='6'), dict(attempts='2'),
+                    dict(iterations='2'), dict(arm4a='0'), dict(paired_pmu='1'), dict(concurrency_trace='1'),
+                    dict(order_cross='1'), dict(h1='qualify'), dict(thread_pin='19:7FFFF'), dict(foreground='0')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                s = self._j4(**{**settings, **bad})
+                s.setUp()
+            s._call.assert_not_called()
+        s = self._j4(**settings)
+        s._check_remote_file_exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
 
     def test_j4_rejects_extra_work_or_wrong_receipt(self):
         for bad in (dict(j4_q0='4'), dict(loops='5'), dict(iterations='2'), dict(attempts='2'),

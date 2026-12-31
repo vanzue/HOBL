@@ -102,10 +102,18 @@ public class PetClinicEvidence {
                 digest(dir.resolve("suite-order.txt")), digest(dir.resolve("test-order.tsv"))));
     }
 
-    // The two qualification rounds use JFR only. Do not infer active workers from the configured limit.
+    // Derive the expectation from the fixed round, never from the observed VM arguments.
+    private static String j4Arm(Path dir) {
+        return switch (dir.getFileName().toString()) {
+            case "paired-Q1", "paired-R1", "paired-R2", "paired-R5" -> "auto";
+            case "paired-Q2", "paired-R3", "paired-R4" -> "j4";
+            default -> null;
+        };
+    }
+
     private static final class CompilerProof {
-        int count, c1, c2;
-        String arguments, command, version, collector, heap;
+        int count, c1, c2, limited;
+        String arguments, command, version, collector, heap, mode;
         final Set<Long> workers = new HashSet<>();
         final Map<String, Instant> loaded = new HashMap<>();
         RecordedEvent discovery;
@@ -127,13 +135,19 @@ public class PetClinicEvidence {
                     require("G1New".equals(e.getString("youngCollector")) && "G1Old".equals(e.getString("oldCollector")), "Expected G1");
                     collector = "G1\t" + e.getInt("parallelGCThreads") + "\t" + e.getInt("concurrentGCThreads");
                 }
-                case "jdk.GCHeapConfiguration" -> heap = e.getLong("initialSize") + "\t" + e.getLong("maxSize")
-                        + "\t" + e.getBoolean("usesCompressedOops") + "\t" + e.getLong("objectAlignment");
+                case "jdk.GCHeapConfiguration" -> {
+                    heap = e.getLong("initialSize") + "\t" + e.getLong("maxSize")
+                            + "\t" + e.getBoolean("usesCompressedOops") + "\t" + e.getLong("objectAlignment");
+                    Object raw = e.getValue("compressedOopsMode");
+                    mode = raw instanceof jdk.jfr.consumer.RecordedObject value ? value.getString("mode") : (String) raw;
+                }
                 case "jdk.Compilation" -> {
                     if (!e.getBoolean("succeded")) break;
                     String compiler = e.getString("compiler");
-                    if ("c1".equals(compiler)) c1++;
-                    else if ("c2".equals(compiler)) c2++;
+                    if ("c1".equals(compiler)) {
+                        c1++;
+                        if (e.getShort("compileLevel") == 2) limited++;
+                    } else if ("c2".equals(compiler)) c2++;
                     else break;
                     workers.add(e.getThread().getId());
                 }
@@ -152,7 +166,7 @@ public class PetClinicEvidence {
         }
 
         void verify(Path dir, String role, long pid, List<String> configs, List<String> activity) throws Exception {
-            boolean j4 = dir.endsWith("paired-Q2");
+            boolean j4 = "j4".equals(j4Arm(dir));
             require(version != null && version.contains(System.getProperty("java.runtime.version"))
                     && collector != null && heap != null && c1 > 0 && c2 > 0, "Missing J4 JVM proof: " + role);
             var flags = Pattern.compile("\\S+").matcher(arguments).results().map(m -> m.group()).toList();
@@ -167,7 +181,9 @@ public class PetClinicEvidence {
                     require(flags.contains("-D" + key + "=" + System.getProperty(key)), "Missing volume option: " + key);
                 }
             }
-            if (!role.equals("fork")) {
+            if (role.equals("attach")) {
+                require(flags.contains("-Dnet.bytebuddy.agent.attacher.dump="), "Missing Byte Buddy attacher option");
+            } else if (!role.equals("fork")) {
                 require(command.contains(" -o ") && command.contains("-Dmaven.repo.local=")
                         && !command.contains("hobl.petclinic.sequence"), "Expected natural offline Maven work");
             } else {
@@ -186,11 +202,13 @@ public class PetClinicEvidence {
     }
 
     private static long recordings(Path dir, boolean ordered) throws Exception {
-        boolean qualify = dir.endsWith("paired-Q1") || dir.endsWith("paired-Q2");
+        boolean qualify = j4Arm(dir) != null;
+        boolean sequence = qualify && dir.getFileName().toString().startsWith("paired-R");
         var suites = qualify ? Set.copyOf(Files.readAllLines(dir.resolve("suite-order.txt"))) : Set.<String>of();
         var configs = new ArrayList<String>();
         var activity = new ArrayList<>(List.of("role\tpid\tconfigured\tc1_success\tc2_success\tworker_ids"));
-        long forkPid = 0;
+        if (sequence) activity.set(0, activity.get(0) + "\tc1_level2\tcompressed_oops_mode\tattach_target");
+        long forkPid = 0, attachTarget = 0;
         var roles = new HashSet<String>();
         var rows = new ArrayList<>(List.of("role\tpid\tjava_tid\tjfr_os_tid\tclass_loads\tjavac_windows\tfile"));
         try (var files = Files.newDirectoryStream(dir, "*.jfr")) {
@@ -232,7 +250,22 @@ public class PetClinicEvidence {
                         }
                     }
                 }
-                // Byte Buddy also starts a Java helper; it cannot substitute for the test fork.
+                // The order check covers the inherited options in the short-lived Byte Buddy JVM too.
+                if (sequence) {
+                    require(proof.command != null && proof.mode != null && ("j4".equals(j4Arm(dir)) || proof.count == 12),
+                            "Missing J4 sequence configuration or unexpected default");
+                    if (role == null) {
+                        var fields = proof.command.strip().split("\\s+");
+                        require(fields.length == 5 && fields[0].equals("net.bytebuddy.agent.Attacher")
+                                && fields[1].equals("com.sun.tools.attach.VirtualMachine")
+                                && fields[3].endsWith("byte-buddy-agent-1.18.17.jar") && fields[4].equals("false"),
+                                "Unrecognized JFR in J4 sequence");
+                        role = "attach";
+                        attachTarget = Long.parseLong(fields[2]);
+                    }
+                    var gc = dir.resolve(file.getFileName().toString().replace(".jfr", ".log"));
+                    require(log(gc).contains("Compressed Oops: Enabled (" + proof.mode + ")"), "Missing or inconsistent heap mode");
+                }
                 if (ordered) {
                     require((hooks > 0) == "fork".equals(role), "Unexpected suite hook load in " + file);
                     require(Files.size(dir.resolve(file.getFileName().toString().replace(".jfr", ".log"))) > 0, "Missing GC log");
@@ -245,6 +278,12 @@ public class PetClinicEvidence {
                     require(hooks == 0 && file.getFileName().toString().equals((role.equals("package") ? "build-" : "test-") + pid + ".jfr"),
                             "Unexpected order helper or J4 recording identity");
                     proof.verify(dir, role, pid, configs, activity);
+                    if (sequence) {
+                        // The observed submode belongs in the ledger, not the invariant heap settings.
+                        int last = activity.size() - 1;
+                        activity.set(last, activity.get(last) + "\t" + proof.limited + "\t" + proof.mode + "\t"
+                                + (role.equals("attach") ? Long.toString(attachTarget) : "-"));
+                    }
                 } else if (System.getProperty("os.name").startsWith("Mac") && !role.equals("test")) {
                     require(Files.size(dir.resolve(role + "-" + pid + ".trace.zip")) > 0, "Missing matching CPU Counters");
                     require(Files.size(dir.resolve(role + ".counters.xml.gz")) > 0, "Missing counter export");
@@ -252,7 +291,12 @@ public class PetClinicEvidence {
                 rows.add(role + "\t" + pid + "\t" + tid + "\t" + osTid + "\t" + loads + "\t" + javac + "\t" + file.getFileName());
             }
         }
-        require(roles.equals(Set.of("package", "test", "fork")), "Expected package, test and Surefire JFRs: " + roles);
+        if (sequence) {
+            require(roles.equals(Set.of("package", "test", "fork", "attach")) && attachTarget == forkPid,
+                    "Expected four JFRs with Byte Buddy targeting this fork: " + roles);
+        } else {
+            require(roles.equals(Set.of("package", "test", "fork")), "Expected package, test and Surefire JFRs: " + roles);
+        }
         write(dir.resolve("jvm-roles.tsv"), rows);
         if (qualify) {
             write(dir.resolve("j4-activity.tsv"), activity);
@@ -336,7 +380,7 @@ public class PetClinicEvidence {
         write(dir.resolve("workload.txt"), List.of("revision=" + revision, "runtime=" + System.getProperty("java.runtime.version"),
                 "vendor=" + System.getProperty("java.vendor"), "architecture=" + System.getProperty("os.arch"),
                 "java_home=" + System.getProperty("java.home"), "cases=" + cases.size(), "skipped=" + skipped));
-        if (dir.endsWith("paired-Q1") || dir.endsWith("paired-Q2")) {
+        if (j4Arm(dir) != null) {
             require(args.length == 3 && !test.contains("HOBL SUITE ORDER ")
                     && coverage.getElementsByTagName("class").getLength() == 25, "Unexpected J4 scope");
             checkSequence(dir, System.getProperty("os.name").startsWith("Windows"));
@@ -346,8 +390,14 @@ public class PetClinicEvidence {
                     && test.lines().filter(s -> s.matches(".* Started \\w+ in [\\d.]+ seconds .*process running for .*" )).count() == 9,
                     "Unexpected J4 build or startup workload");
             recordings(dir, false);
-            if (dir.endsWith("paired-Q2")) {
-                Path base = dir.resolveSibling("paired-Q1");
+            String label = dir.getFileName().toString();
+            if (!label.endsWith("1")) {
+                String prefix = label.substring(0, label.length() - 1);
+                int index = Character.digit(label.charAt(label.length() - 1), 10);
+                Path previousRound = dir.resolveSibling(prefix + (index - 1));
+                require(Files.readAllLines(previousRound.resolve("j4-verified.txt")).equals(List.of(
+                        j4Arm(previousRound), digest(previousRound.resolve("j4-activity.tsv")))), "Missing previous J4 proof");
+                Path base = dir.resolveSibling(prefix + "1");
                 for (String file : List.of("j4-config.tsv", "test-order.tsv", "discovery-order.txt", "workload.txt")) {
                     require(Files.mismatch(dir.resolve(file), base.resolve(file)) == -1, "J4 control mismatch: " + file);
                 }
@@ -359,7 +409,7 @@ public class PetClinicEvidence {
                 }
                 require(coverage.getDocumentElement().isEqualNode(previous.getDocumentElement()), "Application coverage changed");
             }
-            write(dir.resolve("j4-verified.txt"), List.of(dir.endsWith("paired-Q1") ? "auto" : "j4", digest(dir.resolve("j4-activity.tsv"))));
+            write(dir.resolve("j4-verified.txt"), List.of(j4Arm(dir), digest(dir.resolve("j4-activity.tsv"))));
         } else if (args.length == 4) {
             require(coverage.getElementsByTagName("class").getLength() == 25, "Unexpected application coverage scope");
             verifyOrder(dir, args[3], test, recordings(dir, true));
