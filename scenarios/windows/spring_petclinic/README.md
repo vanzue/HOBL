@@ -157,6 +157,27 @@ coverage and probes with the original references. A and B must execute the
 same eleven project goals; C must execute only the two retained goals. Do not
 interpret this as removing all Maven preparation or dependency resolution.
 
+### Balanced Maven lifecycle scores (both platforms, opt-in, no recorder)
+
+Use `maven_abc_score=1 loops=19 paired_ac=1 concurrency_trace=0` instead of
+`maven_abc_q0`, with the same cached prep, full checkout, one iteration,
+one attempt and platform requirements above. This is a separate mode: no
+JFR, WPR, Instruments, GC log, order hook, pin, or verifier between commands.
+The labels refer to the same three goal vectors, not to different JVM flags.
+
+- `paired-M00`: unscored A primer. Keep it for audit.
+- `paired-M01` to `paired-M09`: `ABC CAB BCA`.
+- `paired-M10` to `paired-M18`: `ACB BAC CBA`.
+
+Read each round's `phase-times.tsv`, Maven logs and coverage files; do not
+average the primer or use the last round's metric as the result. The runner
+records the argv vectors and takes two in-process UTC readings around the
+existing second timer (`abc-clock.tsv`, epoch milliseconds on Windows,
+seconds on macOS; `NA` if unavailable). These do not replace either duration.
+The `abc-scored.txt` receipt covers post-run class/resource and classpath
+hashes, not pre-test snapshots or sampled JVM identity. Check all 19 receipts,
+including case order and coverage, before comparing A/B, B/C and A/C.
+
 ### Full Arm 4a policy (Windows ARM64, opt-in)
 
 Use the paired Windows settings above, including Best Performance, a foreground

@@ -13,7 +13,7 @@ class VolumePrepTests(unittest.TestCase):
                       paired_ac='0', concurrency_trace='0', paired_pmu='0', core_freq_unlock='0', affinity_mask='', thread_pin='',
                       trace_filemode='1', arm4a='0', h1='off', recover_22440='0', branchfetch_q0='0', datarefill_q0='0',
                       stall4_q0='0', backendsplit_q0='0', order_cross='0', j4_q0='0', j4_order='0',
-                      maven_abc_q0='0', dut_name='TEST-N1X')
+                      maven_abc_q0='0', maven_abc_score='0', dut_name='TEST-N1X')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key])
         self.providers = {'trace_providers': 'power_light.wprp'}
@@ -208,6 +208,44 @@ class VolumePrepTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'cached prep'):
                 s.setUp()
             s._upload.assert_not_called()
+
+    def test_abc_score_fixed_untraced_order_and_receipt(self):
+        s = self._abc(maven_abc_q0='0', maven_abc_score='1', loops='19')
+        s.setUp()
+        self.assertEqual({c.args[0].split('\\')[-1] for c in s._upload.call_args_list},
+                         {'spring_petclinic_run.ps1', 'spring_petclinic_foreground.ps1', 'PetClinicForeground.cs',
+                          'spring_petclinic_volume.ps1', 'PetClinicEvidence.java', 'MavenAbc.java'})
+        receipts = [f'FOREGROUND VALID loop={i+1}\nMAVEN SCORE VERIFIED M{i:02d} {arm}'
+                    for i, arm in enumerate('AABCCABBCAACBBACCBA')]
+        s._call = Mock(side_effect=receipts)
+        s.runTest()
+        self.assertEqual(s._call.call_count, 19)
+        for i, call in enumerate(s._call.call_args_list, 1):
+            self.assertIn(f'-loop {i} -pairedAC 1 -mavenAbcScore 1 ', call.args[0][1])
+            self.assertNotIn('-concurrencyTrace', call.args[0][1])
+        s._call = Mock(side_effect=receipts[:10] + [receipts[9]])
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        self.assertEqual(s._call.call_count, 11)
+        s._copy_data_from_remote.assert_called_once_with('results')
+
+    def test_abc_score_rejects_wrong_budget_or_overrides(self):
+        options = dict(maven_abc_q0='0', maven_abc_score='1', loops='19')
+        for bad in (dict(loops='3'), dict(loops='18'), dict(loops='20'), dict(maven_abc_q0='1'),
+                    dict(maven_abc_score='2'), dict(j4_order='1'), dict(j4_q0='1'), dict(iterations='2'),
+                    dict(attempts='2'), dict(foreground='0'), dict(arm4a='0'), dict(workspace_drive='E'),
+                    dict(concurrency_trace='1'), dict(order_cross='1'), dict(thread_pin='19:783E0'),
+                    dict(h1='score'), dict(trace_filemode='1'), dict(paired_ac='0')):
+            s = self._abc(**{**options, **bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+            s._upload.assert_not_called()
+        s = self._abc(**options)
+        s._check_remote_file_exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
 
     def _j4(self, **overrides):
         base = dict(j4_q0='1', workspace_drive='D', loops='2', arm4a='1', trace_filemode='0')

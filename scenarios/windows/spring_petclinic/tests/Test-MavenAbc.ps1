@@ -12,6 +12,28 @@ foreach ($name in 'foreground','run') {
     $guard = $text.Substring(0, $text.IndexOf('$scriptDrive = '))
     if ($guard -notmatch 'mavenAbcQ0' -or $guard -match 'mvnw|New-Item|Start-Process|Set-Content') { throw 'Invalid guard' }
     $entry = [scriptblock]::Create($guard)
+    foreach ($loopNo in 1,9,10,11,19) {
+        $key = if ($name -eq 'foreground') { 'loop' } else { 'pairedRound' }
+        $par = @{mavenAbcScore=1; workspaceDrive='D'; expectedFileSystem='REFS'}
+        if ($name -eq 'foreground') { $par.startTime='a'; $par.pairedAC=1 }
+        $par[$key]=$loopNo
+        & $entry @par
+        foreach ($bad in 'mixed','j4','pin','trace','twenty','zero') {
+            $test = $par.Clone()
+            switch ($bad) {
+                mixed { $test.mavenAbcQ0=1 }
+                j4 { $test.j4Order=1 }
+                pin { $test.threadPin='19:0x7FFFF' }
+                trace { if ($name -eq 'foreground') { $test.concurrencyTrace=1 } else { $test.traceRun="1-$([guid]::NewGuid())" } }
+                twenty { $test[$key]=20 }
+                zero { $test[$key]=0 }
+            }
+            $refused=$false
+            try { & $entry @test } catch { $refused=$true }
+            if (!$refused) { throw "Accepted $name $bad score $loopNo" }
+            "PASS score guard $name $loopNo $bad"
+        }
+    }
     foreach ($loopNo in 1..3) {
         foreach ($case in 'pass','extra','zero','invalid','pmu','trace','old','orderJ4','h1','order','mask','pin','counter','drive','fs','unpaired') {
             $opt = @{mavenAbcQ0=1; workspaceDrive='D'; expectedFileSystem='REFS'}
@@ -70,6 +92,20 @@ try {
         }
     }
     $mavenAbcQ0 = 0
+    $mavenAbcScore = 1
+    $select = [scriptblock]::Create(($text -split '\r?\n' | Where-Object { $_ -match '^    \$label = if|^            \$previous = if|^\$captureJvm = ' }) -join "`n")
+    $traceRun=$j4Q0=$j4Order=$null
+    foreach ($pairedRound in 1..19) {
+        . $select
+        . $goals
+        $index = $pairedRound - 1
+        $arm = 'AABCCABBCAACBBACCBA'.Substring($index,1)
+        if ($label -cne ('M{0:D2}' -f $index) -or $captureJvm -or $arm -cne $abcArm -or
+            ($index -gt 0 -and $previous -cne ('M{0:D2}' -f ($index - 1))) -or
+            ($testGoals -join ' ') -cne $expected['ABC'.IndexOf($arm)]) { throw "Invalid score $pairedRound" }
+        "PASS score vector $label $arm"
+    }
+    $mavenAbcScore = 0
     . $goals
     if ($testGoals.Count -ne 1 -or $testGoals[0] -cne 'test') { throw 'Changed normal goal' }
     $orderOptions = @('-Dexample=a', '-Dexample=b')

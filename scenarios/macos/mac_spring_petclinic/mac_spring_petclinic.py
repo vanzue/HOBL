@@ -29,6 +29,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'j4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'j4_order', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'maven_abc_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'maven_abc_score', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'h1', 'off', valOptions=['off','qualify','score','stateq','states'])
 
 
@@ -66,14 +67,18 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         if self.j4_order:
             self.j4_arms = ('auto', 'auto', 'j4', 'j4', 'auto')  # primer, AB, BA
         abc = Params.get(self.module, 'maven_abc_q0')
-        if abc not in ('0', '1') or (abc == '1' and self.j4_arms):
-            raise ValueError('maven_abc_q0 must be 0/1 and cannot be combined with J4')
+        score = Params.get(self.module, 'maven_abc_score')
+        if (abc, score) not in (('0', '0'), ('1', '0'), ('0', '1')) or ('1' in (abc, score) and self.j4_arms):
+            raise ValueError('Maven ABC qualification, scoring and J4 are mutually exclusive 0/1 flags')
         self.maven_abc = abc == '1'
-        self.qualification = ('A', 'B', 'C') if self.maven_abc else self.j4_arms
-        if self.qualification and (self.platform.lower() != 'macos' or self.loops != str(len(self.qualification))
+        self.abc_score = score == '1'
+        self.fixed_arms = 'ABC' if self.maven_abc else self.j4_arms
+        if self.abc_score:
+            self.fixed_arms = 'A' + 'ABCCABBCA' + 'ACBBACCBA'  # primer, then six balanced triples
+        if self.fixed_arms and (self.platform.lower() != 'macos' or self.loops != str(len(self.fixed_arms))
                                  or not self.paired_ac or self.concurrency_trace or self.order_cross
                                  or self.pmu_inventory or self.bridge4 or self.mode != 'off'):
-            raise ValueError('J4 or Maven ABC requires its fixed standalone paired Mac sequence, JFR only')
+            raise ValueError('J4 or Maven ABC requires its fixed standalone paired Mac sequence')
         if self.order_cross and (self.platform.lower() != 'macos' or self.loops != '4' or self.pmu_inventory
                                  or self.bridge4 or not self.paired_ac or not self.concurrency_trace or self.mode != 'off'
                                  or Params.get('global', 'config_check') != '0'
@@ -101,7 +106,7 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             raise ValueError('H1 requires paired diagnostic collection after qualification or five scoring rounds')
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (not self.qualification and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.fixed_arms and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             tools = set(Params.get('global', 'tools').split())
             if tools - {'display_brightness', 'audio_volume', 'run_report'} or Params.getCalculated('trace_providers'):
@@ -111,11 +116,11 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
         source = os.path.join('scenarios', 'macos', self.module, self.resources)
 
         # Test if already set up
-        if self.qualification and not self.prep_status_enable:
-            raise RuntimeError('Qualification requires cached prep checks')
+        if self.fixed_arms and not self.prep_status_enable:
+            raise RuntimeError('Fixed sequence requires cached prep checks')
         if self.checkPrepStatus([self.module + self.prep_version]):
-            if self.qualification:
-                raise RuntimeError('Qualification requires cached prep; no additional online run')
+            if self.fixed_arms:
+                raise RuntimeError('Fixed sequence requires cached prep; no additional online run')
             if self.order_cross:
                 raise RuntimeError('Order crossover requires cached prep; no online prep or extra run')
             if self.bridge4:
@@ -138,8 +143,10 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             # Upload files individually: replacing the resources directory deletes the prepared JDK.
             files = [os.path.join(source, f'{self.module}_run.sh'),
                      r'scenarios\common\petclinic_trace\PetClinicEvidence.java']
+            if self.maven_abc or self.abc_score:
+                files.append(r'scenarios\common\petclinic_trace\MavenAbc.java')
             if self.maven_abc:
-                files.extend(fr'scenarios\common\petclinic_trace\{name}' for name in ('MavenAbc.java', 'maven-abc.jfc'))
+                files.append(r'scenarios\common\petclinic_trace\maven-abc.jfc')
             if self.concurrency_trace or self.j4_arms:
                 files.append(r'scenarios\windows\spring_petclinic\spring_petclinic_resources\concurrency.jfc')
             if self.concurrency_trace:
@@ -170,12 +177,19 @@ class MacSpringPetClinic(core.app_scenario.Scenario):
             if not isinstance(output, str) or 'PMU INVENTORY COMPLETE' not in output.splitlines():
                 raise RuntimeError('Missing Mac PMU inventory receipt')
             return
-        if self.qualification:
-            mode, prefix = ('MAVEN ABC', 'L') if self.maven_abc else ('J4', 'R' if self.j4_order else 'Q')
+        if self.fixed_arms:
+            if self.abc_score:
+                mode, prefix = 'MAVEN SCORE', 'M'
+            else:
+                mode, prefix = ('MAVEN ABC', 'L') if self.maven_abc else ('J4', 'R' if self.j4_order else 'Q')
             try:
-                for loop, arm in enumerate(self.qualification, 1):
-                    label = f'{prefix}{loop}'
-                    logging.info('%s qualification %s: %s (JFR only, not scored)', mode, label, arm)
+                for loop, arm in enumerate(self.fixed_arms, 1):
+                    if self.abc_score:
+                        label = f'M{loop - 1:02d}'
+                        logging.info('%s %s: %s (%s)', mode, label, arm, 'primer' if loop == 1 else 'untraced')
+                    else:
+                        label = f'{prefix}{loop}'
+                        logging.info('%s qualification %s: %s (JFR only, not scored)', mode, label, arm)
                     cmd = ['zsh', f'{self.target}/{self.module}_run.sh {label}']
                     out = self._call(cmd, timeout=1800, fail_on_exception=False)
                     required = {f'PAIRED VALID {label}', f'{mode} VERIFIED {label} {arm}'}

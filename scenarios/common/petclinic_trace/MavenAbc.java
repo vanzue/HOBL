@@ -24,8 +24,9 @@ import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordedMethod;
 import jdk.jfr.consumer.RecordingFile;
 
-// Qualification helper only. Run outside the two Maven invocations, never as an agent.
+// Never loaded in a workload JVM. Scored rounds call this only after both timers and the report.
 public class MavenAbc {
+    private static final String SCORE_ORDER = "A" + "ABCCABBCA" + "ACBBACCBA";
     private static final String S = "org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test@default-test";
     private static final String J = "org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent@default";
     private static final String LAUNCHER = "org.codehaus.plexus.classworlds.launcher.Launcher -o -Dmaven.repo.local=";
@@ -83,7 +84,11 @@ public class MavenAbc {
             }
         }
         require(!jars.isEmpty() && !inputs.isEmpty(), "Missing package outputs");
-        if (before) {
+        if (isScore(dir)) {
+            // Only final inputs can be attested without interrupting the two commands.
+            write(dir.resolve("abc-classes.tsv"), inputs);
+            write(dir.resolve("abc-jars.tsv"), jars);
+        } else if (before) {
             require(!Files.exists(TARGET.resolve("jacoco.exec")) && !Files.exists(TARGET.resolve("surefire-reports")),
                     "Stale test outputs after package");
             write(dir.resolve("abc-classes.tsv"), inputs);
@@ -109,7 +114,17 @@ public class MavenAbc {
                 .results().map(m -> m.group(1) + "@" + m.group(2)).toList();
     }
 
+    private static boolean isScore(Path dir) {
+        return dir.getFileName().toString().matches("paired-M(0[0-9]|1[0-8])");
+    }
+
+    private static int scoreIndex(Path dir) {
+        require(isScore(dir), "Invalid score label");
+        return Integer.parseInt(dir.getFileName().toString().substring("paired-M".length()));
+    }
+
     private static String arm(Path dir) {
+        if (isScore(dir)) return String.valueOf(SCORE_ORDER.charAt(scoreIndex(dir)));
         return switch (dir.getFileName().toString()) {
             case "paired-L1" -> "A";
             case "paired-L2" -> "B";
@@ -276,8 +291,9 @@ public class MavenAbc {
             for (Path p : files.sorted().toList()) {
                 String name = p.getFileName().toString();
                 if (name.startsWith("abc-") || name.endsWith(".jfr") || MATCH.contains(name) || name.equals("jacoco.xml")
-                        || name.equals("jacoco.exec") || name.equals("jvm-roles.tsv") || name.equals("maven-test.log") || name.equals("maven-package.log")) {
-                    if (!name.equals("abc-verified.txt")) rows.add(name + "\t" + hash(p));
+                        || name.equals("jacoco.exec") || name.equals("jvm-roles.tsv") || name.equals("maven-test.log") || name.equals("maven-package.log")
+                        || (isScore(dir) && (name.equals("phase-times.tsv") || name.equals("surefire.xml")))) {
+                    if (!name.equals("abc-verified.txt") && !name.equals("abc-scored.txt")) rows.add(name + "\t" + hash(p));
                 }
             }
         }
@@ -291,10 +307,30 @@ public class MavenAbc {
                               : "2bd90d24f9bb4d62b3eb447fe0cc53dc1ee5730efbad4e5b557e29ae07192980";
         require(hash(dir.resolve("test-order.tsv")).equals(expected), "Non-native execution or unexpected cases");
         var suites = Files.readAllLines(dir.resolve("suite-order.txt"));
-        var fork = recordings(dir, repo, arm, suites);
+        boolean score = isScore(dir);
+        long fork;
+        if (score) {
+            try (var files = Files.newDirectoryStream(dir, "*.jfr")) {
+                require(!files.iterator().hasNext(), "Unexpected recording in score");
+            }
+            var common = List.of("-o", "-Dmaven.repo.local=" + repo);
+            var pack = new ArrayList<>(common);
+            pack.addAll(List.of("-DskipTests", "package"));
+            var goals = new ArrayList<>(common);
+            goals.addAll(List.of(second(arm).split(" ")));
+            require(Files.readAllLines(dir.resolve("abc-package-argv.txt")).equals(pack)
+                    && Files.readAllLines(dir.resolve("abc-test-argv.txt")).equals(goals), "Score command mismatch");
+            var pids = Pattern.compile("\\b(\\d+) --- \\[\\s*main].* : Started \\w+ in ").matcher(log(dir.resolve("maven-test.log")))
+                    .results().map(m -> m.group(1)).distinct().toList();
+            require(pids.size() == 1, "Expected starts from a single test process");
+            fork = Long.parseLong(pids.getFirst());
+            snapshot(dir, false);
+        } else {
+            fork = recordings(dir, repo, arm, suites);
+            require(Files.readAllLines(dir.resolve("abc-exec.sha")).equals(List.of(hash(dir.resolve("jacoco.exec")))), "Changed coverage session");
+        }
         checkGoals(dir, arm, fork);
         classpath(dir, repo, suites);
-        require(Files.readAllLines(dir.resolve("abc-exec.sha")).equals(List.of(hash(dir.resolve("jacoco.exec")))), "Changed coverage session");
         var factory = DocumentBuilderFactory.newInstance();
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
         factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
@@ -302,25 +338,33 @@ public class MavenAbc {
         var current = parser.parse(dir.resolve("jacoco.xml").toFile());
         require(current.getElementsByTagName("class").getLength() == 25 && current.getElementsByTagName("sessioninfo").getLength() == 1, "Coverage shape");
         current.getDocumentElement().removeChild(current.getElementsByTagName("sessioninfo").item(0));
-        for (int i = 1; i <= "ABC".indexOf(arm); i++) {
-            Path prev = dir.resolveSibling("paired-L" + i);
-            require(receipt(prev).equals(Files.readAllLines(prev.resolve("abc-verified.txt"))), "Invalid previous ABC receipt");
-            for (String name : MATCH) require(Files.mismatch(prev.resolve(name), dir.resolve(name)) == -1, "ABC input changed: " + name);
+        String proof = score ? "abc-scored.txt" : "abc-verified.txt";
+        int previous = score ? scoreIndex(dir) : "ABC".indexOf(arm);
+        // Score checks the immediate predecessor only: constant work per measured round, transitive equality.
+        for (int i = score ? Math.max(1, previous) : 1; i <= previous; i++) {
+            String label = score ? String.format(java.util.Locale.ROOT, "paired-M%02d", i - 1) : "paired-L" + i;
+            Path prev = dir.resolveSibling(label);
+            require(receipt(prev).equals(Files.readAllLines(prev.resolve(proof))), "Invalid previous ABC receipt");
+            for (String name : MATCH) {
+                if (score && (name.equals("discovery-order.txt") || name.equals("abc-config.tsv"))) continue;
+                require(Files.mismatch(prev.resolve(name), dir.resolve(name)) == -1, "ABC input changed: " + name);
+            }
             var old = parser.parse(prev.resolve("jacoco.xml").toFile());
             old.getDocumentElement().removeChild(old.getElementsByTagName("sessioninfo").item(0));
             require(current.getDocumentElement().isEqualNode(old.getDocumentElement()), "Application coverage changed");
         }
-        write(dir.resolve("abc-verified.txt"), receipt(dir));
+        write(dir.resolve(proof), receipt(dir));
     }
 
     public static void main(String[] args) throws Exception {
         require(args.length == 3, "Expected stage, results directory and repository");
         Path dir = Path.of(args[1]), repo = Path.of(args[2]).toAbsolutePath().normalize();
         arm(dir);
+        require(isScore(dir) == args[0].equals("score"), "Score and qualification cannot be mixed");
         switch (args[0]) {
             case "package" -> snapshot(dir, true);
             case "test" -> snapshot(dir, false);
-            case "verify" -> verify(dir, repo);
+            case "verify", "score" -> verify(dir, repo);
             default -> throw new IllegalArgumentException("Unknown verification stage");
         }
     }

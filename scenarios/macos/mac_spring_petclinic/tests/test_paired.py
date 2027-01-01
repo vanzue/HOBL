@@ -19,7 +19,7 @@ class PairedMacTests(unittest.TestCase):
     def scenario(self, **overrides):
         values = dict(platform='macos', loops='5', iterations='1', attempts='1', paired_ac='1', concurrency_trace='0', h1='off',
                       pmu_inventory='0', bridge4_q0='0', bridge4_switch_q0='0', order_cross='0', j4_q0='0', j4_order='0',
-                      maven_abc_q0='0', config_check='1',
+                      maven_abc_q0='0', maven_abc_score='0', config_check='1',
                       tools='display_brightness audio_volume run_report')
         values.update(overrides)
         params = Mock(get=lambda module, key: values[key], getCalculated=lambda key: '')
@@ -73,6 +73,41 @@ class PairedMacTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'cached prep'):
                 s.setUp()
             s._upload.assert_not_called()
+
+    def test_abc_score_no_recorders_and_all_labels(self):
+        s = self.scenario(maven_abc_score='1', loops='19')
+        s.setUp()
+        self.assertEqual({PureWindowsPath(c.args[0]).name for c in s._upload.call_args_list},
+                         {'mac_spring_petclinic_run.sh', 'PetClinicEvidence.java', 'MavenAbc.java'})
+        receipts = [f'PAIRED VALID M{i:02d}\nMAVEN SCORE VERIFIED M{i:02d} {arm}'
+                    for i, arm in enumerate('AABCCABBCAACBBACCBA')]
+        s._call.side_effect = receipts
+        s.runTest()
+        self.assertEqual([c.args[0] for c in s._call.call_args_list],
+                         [['zsh', f'{s.target}/mac_spring_petclinic_run.sh M{i:02d}'] for i in range(19)])
+        s._copy_data_from_remote = Mock()
+        s.result_dir = 'result'
+        s._call = Mock(side_effect=receipts[:10] + [receipts[9]])
+        with self.assertRaisesRegex(RuntimeError, 'missing receipt'):
+            s.runTest()
+        self.assertEqual(s._call.call_count, 11)
+        s._copy_data_from_remote.assert_called_once_with('result')
+
+    def test_abc_score_rejects_mixed_or_unprepared(self):
+        for bad in (dict(loops='3'), dict(loops='18'), dict(loops='20'), dict(maven_abc_score='x'),
+                    dict(maven_abc_q0='1'), dict(j4_order='1'), dict(j4_q0='1'), dict(bridge4_switch_q0='1'),
+                    dict(order_cross='1'), dict(paired_ac='0'), dict(h1='qualify'), dict(pmu_inventory='1'),
+                    dict(concurrency_trace='1'), dict(iterations='2'), dict(attempts='2'), dict(tools='power_light')):
+            s = self.scenario(**{**dict(maven_abc_score='1', loops='19'), **bad})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                s.setUp()
+            s._call.assert_not_called()
+            s._upload.assert_not_called()
+        s = self.scenario(maven_abc_score='1', loops='19')
+        s.checkPrepStatus.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'cached prep'):
+            s.setUp()
+        s._upload.assert_not_called()
 
     def test_j4_two_jfr_only_rounds_and_wrong_receipt(self):
         s = self.scenario(j4_q0='1', loops='2')

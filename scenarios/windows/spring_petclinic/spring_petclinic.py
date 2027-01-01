@@ -32,6 +32,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
     Params.setDefault(module, 'j4_q0', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'j4_order', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'maven_abc_q0', '0', valOptions=['0', '1'])
+    Params.setDefault(module, 'maven_abc_score', '0', valOptions=['0', '1'])
     Params.setDefault(module, 'core_freq_unlock', '0')
     Params.setDefault(module, 'workspace_drive', '')
     Params.setDefault(module, 'workspace_filesystem', '')
@@ -124,16 +125,20 @@ class SpringPetClinic(core.app_scenario.Scenario):
         if self.j4_order:
             self.j4_arms = ('auto', 'auto', 'j4', 'j4', 'auto')  # primer, AB, BA
         abc = Params.get(self.module, 'maven_abc_q0')
-        if abc not in ('0', '1') or (abc == '1' and self.j4_arms):
-            raise ValueError('maven_abc_q0 must be 0/1 and cannot be combined with J4')
+        score = Params.get(self.module, 'maven_abc_score')
+        if (abc, score) not in (('0', '0'), ('1', '0'), ('0', '1')) or ('1' in (abc, score) and self.j4_arms):
+            raise ValueError('Maven ABC qualification, scoring and J4 are mutually exclusive 0/1 flags')
         self.maven_abc = abc == '1'
-        self.qualification = ('A', 'B', 'C') if self.maven_abc else self.j4_arms
-        if self.qualification and (self.platform.lower() != 'windows' or not self.paired_ac or self.loops != str(len(self.qualification))
+        self.abc_score = score == '1'
+        self.fixed_arms = 'ABC' if self.maven_abc else self.j4_arms
+        if self.abc_score:
+            self.fixed_arms = 'A' + 'ABCCABBCA' + 'ACBBACCBA'  # primer, then six balanced triples
+        if self.fixed_arms and (self.platform.lower() != 'windows' or not self.paired_ac or self.loops != str(len(self.fixed_arms))
                                  or self.concurrency_trace or self.paired_pmu or self.order_cross or self.counter_arm
                                  or self.h1 != 'off' or self.core_freq_unlock or thread_pin or affinity_mask
                                  or arm4a != '1' or drive.rstrip(':').upper() != 'D' or Params.get(ppm, 'recover_22440') != '0'
                                  or Params.get('global', 'trace_filemode') != '0'):
-            raise ValueError('J4 or Maven ABC requires its fixed unpinned D: Arm 4a paired sequence, JFR only')
+            raise ValueError('J4 or Maven ABC requires its fixed unpinned D: Arm 4a paired sequence')
         if self.order_cross:
             self.order_host = Params.get('global', 'dut_name')
             if (self.platform.lower() != 'windows' or self.loops != '4' or self.counter_arm or self.h1 != 'off'
@@ -176,7 +181,7 @@ class SpringPetClinic(core.app_scenario.Scenario):
             return super().setUp()
         if self.paired_ac:
             if (Params.get('global', 'iterations') != '1' or Params.get('global', 'attempts') != '1'
-                    or (not self.qualification and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
+                    or (not self.fixed_arms and not self.order_cross and self.h1 == 'off' and self.loops not in (('1', '2') if self.concurrency_trace else ('5',)))):
                 raise ValueError('paired_ac requires one iteration and attempt: 5 scoring loops or 1-2 diagnostic loops')
             if not self.foreground or filesystem != 'REFS':
                 raise ValueError('paired_ac requires foreground=1 and a verified ReFS workspace')
@@ -215,8 +220,8 @@ class SpringPetClinic(core.app_scenario.Scenario):
             receipt is not None and self.prep_status_enable and
             not self._check_remote_file_exists(receipt, in_exec_path=False)
         )
-        if self.qualification and (needs_prep or not self.prep_status_enable):
-            raise RuntimeError('Qualification requires cached prep and a verified ReFS receipt')
+        if self.fixed_arms and (needs_prep or not self.prep_status_enable):
+            raise RuntimeError('Fixed paired sequence requires cached prep and a verified ReFS receipt')
         if (self.stall_arg or self.order_cross) and (needs_prep or not self.prep_status_enable):
             raise RuntimeError(f'{self.counter_arm or "Order crossover"} requires the prepared ReFS checkout; no extra prep run')
         if needs_prep:
@@ -268,10 +273,11 @@ class SpringPetClinic(core.app_scenario.Scenario):
                     self._upload(fr'scenarios\common\petclinic_trace\{name}', self.target, check_modified=False)
             if self.counter_arm:
                 self._upload(fr'providers\Cpi{self.counter_arm}.wprp', self.target, check_modified=False)
+            if self.maven_abc or self.abc_score:
+                self._upload(r'scenarios\common\petclinic_trace\MavenAbc.java', self.target, check_modified=False)
             if self.maven_abc:
-                for name in ('MavenAbc.java', 'maven-abc.jfc'):
-                    self._upload(fr'scenarios\common\petclinic_trace\{name}', self.target, check_modified=False)
-            if self.counter_arm or self.order_cross or self.qualification:
+                self._upload(r'scenarios\common\petclinic_trace\maven-abc.jfc', self.target, check_modified=False)
+            if self.counter_arm or self.order_cross or self.fixed_arms:
                 self._upload(fr'scenarios\windows\{self.module}\{self.resources}\spring_petclinic_volume.ps1',
                              self.target, check_modified=False)
             # The diagnostic runner owns one named WPR session, not HOBL's whole-plan collector.
@@ -298,16 +304,22 @@ class SpringPetClinic(core.app_scenario.Scenario):
                        fail_on_exception=False, expected_exit_code="0", timeout=900)
             return
         start_time = datetime.now().astimezone().isoformat()
-        if self.qualification:
-            if self.maven_abc:
+        if self.fixed_arms:
+            if self.abc_score:
+                mode, prefix, flag = 'MAVEN SCORE', 'M', '-mavenAbcScore'
+            elif self.maven_abc:
                 mode, prefix, flag = 'MAVEN ABC', 'L', '-mavenAbcQ0'
             else:
                 mode = 'J4'
                 prefix, flag = ('R', '-j4Order') if self.j4_order else ('Q', '-j4Q0')
             try:
-                for loop, arm in enumerate(self.qualification, 1):
-                    label = f'{prefix}{loop}'
-                    logging.info('%s qualification %s: %s (JFR only, not scored)', mode, label, arm)
+                for loop, arm in enumerate(self.fixed_arms, 1):
+                    if self.abc_score:
+                        label = f'M{loop - 1:02d}'
+                        logging.info('%s %s: %s (%s)', mode, label, arm, 'primer' if loop == 1 else 'untraced')
+                    else:
+                        label = f'{prefix}{loop}'
+                        logging.info('%s qualification %s: %s (JFR only, not scored)', mode, label, arm)
                     cmd = (f'-NoProfile -File "{self.target}\\{self.module}_foreground.ps1" -loop {loop} '
                            f'-pairedAC 1 {flag} 1 -startTime {start_time}{self.drive_arg}')
                     out = self._call(['pwsh', cmd], fail_on_exception=False, timeout=1800)

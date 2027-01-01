@@ -10,7 +10,12 @@ COUNTER_ARM=${2-}
 ORDER_ARM=
 J4_ARM=
 ABC_ARM=
+ABC_SCORE=
 case "$ROUND_LABEL" in
+    M00|M01|M05|M09|M10|M14|M18) ABC_SCORE=1; ABC_ARM=A ;;
+    M02|M06|M07|M12|M13|M17) ABC_SCORE=1; ABC_ARM=B ;;
+    M03|M04|M08|M11|M15|M16) ABC_SCORE=1; ABC_ARM=C ;;
+    M*) echo ' ERROR - Invalid Maven score round'; exit 1 ;;
     L1) ABC_ARM=A ;;
     L2) ABC_ARM=B ;;
     L3) ABC_ARM=C ;;
@@ -166,7 +171,9 @@ save_power() {
 run_timed() {
     local phase="$1"
     shift
-    if [ -n "$ABC_ARM" ]; then
+    if [ -n "$ABC_SCORE" ]; then
+        "$@"
+    elif [ -n "$ABC_ARM" ]; then
         JAVA_TOOL_OPTIONS="-XX:StartFlightRecording=settings=$RESOURCES/maven-abc.jfc,filename=$ROUND_DIR/$phase-%p.jfr,dumponexit=true -Xlog:jfr+startup=off" "$@"
     elif [ -n "$J4_ARM" ]; then
         # Only the timed Maven commands and their children (Surefire and Byte Buddy) inherit this change.
@@ -187,7 +194,7 @@ run_timed() {
 
 if [ -n "$ROUND_LABEL" ]; then
     case "$ROUND_LABEL" in
-        S[1-5]|D1|Q1|Q2|R[1-5]|L[1-3]) ;;
+        S[1-5]|D1|Q1|Q2|R[1-5]|L[1-3]|M0[0-9]|M1[0-8]) ;;
         D[2-4]) [ -n "$ORDER_ARM" ] || exit 1 ;;
         *) log " ERROR - Invalid paired round"; exit 1 ;;
     esac
@@ -216,7 +223,18 @@ if [ -n "$ROUND_LABEL" ]; then
         trap 'pmset -g custom > "$ROUND_DIR/power-settings-end.txt"; pmset -g batt > "$ROUND_DIR/power-end.txt"' EXIT
     fi
     if [ -n "$ABC_ARM" ]; then
-        [ -s "$RESOURCES/maven-abc.jfc" ] && [ -s "$RESOURCES/MavenAbc.java" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
+        [ -s "$RESOURCES/MavenAbc.java" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
+        if [ -n "$ABC_SCORE" ]; then
+            # Load once before clean. Missing clock is explicit; never launch a date process around test.
+            ABC_CLOCK=
+            if zmodload zsh/datetime 2>/dev/null && [ -n "${EPOCHREALTIME-}" ]; then ABC_CLOCK=1; fi
+            if [ "$ROUND_LABEL" != M00 ]; then
+                previous=$(printf 'M%02d' "$((10#${ROUND_LABEL#M} - 1))") || exit 1
+                [ -s "$LOG_DIR/paired-$previous/abc-scored.txt" ] || exit 1
+            fi
+        else
+            [ -s "$RESOURCES/maven-abc.jfc" ] || exit 1
+        fi
         [ "$(git rev-parse HEAD)" = 1a87d2987d2cb7bd4247859db286b068cad1c40c ] && git diff --quiet HEAD -- || exit 1
         [ "$(git rev-parse --is-shallow-repository)" = false ] && [ "$(git rev-list --count HEAD)" = 1054 ] || exit 1
         case "$ROUND_LABEL" in
@@ -264,7 +282,7 @@ check_status "Maven package (build)"
 parse_time_output "$LOG_DIR/mac_spring_petclinic_build_time.log" "build"
 
 log "-- spring_petclinic build ended"
-if [ -n "$ABC_ARM" ]; then abc_evidence package; fi
+if [ -n "$ABC_ARM" ] && [ -z "$ABC_SCORE" ]; then abc_evidence package; fi
 
 log "-- spring_petclinic tests started"
 
@@ -284,8 +302,12 @@ elif [ -n "$ABC_ARM" ]; then
         *) exit 1 ;;
     esac
 fi
+if [ -n "$ABC_SCORE" ]; then abc_before=${ABC_CLOCK:+$EPOCHREALTIME}; fi
 run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic "$@" > "$MAVEN_TEST_LOG" 2>&1
-check_status "Maven test"
+test_rc=$?
+if [ -n "$ABC_SCORE" ]; then abc_after=${ABC_CLOCK:+$EPOCHREALTIME}; fi
+if [ "$test_rc" -ne 0 ]; then log ' ERROR - Maven test failed'; exit 1; fi
+log '✓ Maven test successful'
 
 # Parse test phase timing
 parse_time_output "$LOG_DIR/mac_spring_petclinic_test_time.log" "test"
@@ -294,7 +316,13 @@ log "-- spring_petclinic tests completed"
 
 if [ -n "$ROUND_LABEL" ]; then
     save_power after
-    if [ -n "$ABC_ARM" ]; then abc_evidence test; fi
+    if [ -n "$ABC_SCORE" ]; then
+        printf '%s\n' -o "-Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic" -DskipTests package > "$ROUND_DIR/abc-package-argv.txt" || exit 1
+        printf '%s\n' -o "-Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic" "$@" > "$ROUND_DIR/abc-test-argv.txt" || exit 1
+        printf 'epoch_s\t%s\t%s\n' "${abc_before:-NA}" "${abc_after:-NA}" > "$ROUND_DIR/abc-clock.tsv" || exit 1
+    elif [ -n "$ABC_ARM" ]; then
+        abc_evidence test
+    fi
     if [ -n "$J4_ARM$ABC_ARM" ]; then
         pmset -g custom > "$ROUND_DIR/power-settings-end.txt" || exit 1
         cmp -s "$ROUND_DIR/power-settings.txt" "$ROUND_DIR/power-settings-end.txt" || exit 1
@@ -308,7 +336,11 @@ if [ -n "$ROUND_LABEL" ]; then
     if [ -n "$ORDER_ARM" ]; then set -- "$@" "$ORDER_ARM"; fi
     "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$@" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
-    if [ -n "$ABC_ARM" ]; then
+    if [ -n "$ABC_SCORE" ]; then
+        abc_evidence score
+        [ -s "$ROUND_DIR/abc-scored.txt" ] || exit 1
+        log "MAVEN SCORE VERIFIED $ROUND_LABEL $ABC_ARM"
+    elif [ -n "$ABC_ARM" ]; then
         abc_evidence verify
         [ -s "$ROUND_DIR/abc-verified.txt" ] || exit 1
         log "MAVEN ABC VERIFIED $ROUND_LABEL $ABC_ARM"

@@ -40,6 +40,39 @@ class MavenAbcArguments(unittest.TestCase):
         return subprocess.run([SHELL, *flags, '-s', '--', *args], input=self.body, text=True,
                               cwd=cwd, capture_output=True, timeout=15)
 
+    def test_score_plan_and_no_inherited_recording(self):
+        goals = {'A': ['test'], 'B': ['process-test-classes', S], 'C': [J, S]}
+        with tempfile.TemporaryDirectory() as root:
+            for i, arm in enumerate('AABCCABBCAACBBACCBA'):
+                result = self.run_args(root, f'M{i:02d}')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                clean, build, second = [x.split('\t') for x in result.stdout.splitlines()]
+                self.assertEqual(clean[2:4], ['-V', '-o'])
+                for cmd, suffix in [(build, ['-DskipTests', 'package']), (second, goals[arm])]:
+                    self.assertEqual(cmd[0], '')
+                    self.assertEqual(cmd[cmd.index('./mvnw'):], ['./mvnw', '-o', '-Dmaven.repo.local=bin/m2-spring-petclinic', *suffix])
+            for args in [('M0',), ('M19',), ('M010',), ('M02', 'order-A'), ('M00', ''), ('M03', 'test')]:
+                self.assertNotEqual(self.run_args(root, *args).returncode, 0)
+
+    def test_score_clock_does_not_hide_test_failure(self):
+        src = SCRIPT.read_text(encoding='utf-8')
+        section = src[src.index('if [ -n "$ABC_SCORE" ]; then abc_before='):src.index('# Parse test phase timing')]
+        self.assertNotIn('abc_evidence', section)
+        flags = ['--noprofile', '--norc'] if os.name == 'nt' else ['-f']
+        with tempfile.TemporaryDirectory() as root:
+            for rc in (0, 37):
+                body = ('if [ -n "${ZSH_VERSION-}" ]; then zmodload zsh/datetime || exit 2; fi\n'
+                        f'run_timed() {{ return {rc}; }}\nlog() {{ :; }}\nABC_SCORE=1\nABC_CLOCK=1\n'
+                        'MAVEN_TEST_LOG=test.log\n' + section + '\nprintf "%s %s" "$abc_before" "$abc_after"\n')
+                result = subprocess.run([SHELL, *flags, '-s'], cwd=root, input=body, text=True,
+                                        capture_output=True, timeout=15)
+                if rc:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    before, after = map(float, result.stdout.split())
+                    self.assertLessEqual(before, after)
+
     def test_fixed_arguments_and_previous_receipt(self):
         with tempfile.TemporaryDirectory() as root:
             for i, expected in enumerate((['test'], ['process-test-classes', S], [J, S]), 1):
