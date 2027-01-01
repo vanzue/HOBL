@@ -134,6 +134,29 @@ compressed-oop submode (observed, not forced) and target PID. Require the
 same heap sizes, alignment, compression setting, collector, application
 coverage and native test/discovery order across all five runs.
 
+### Maven lifecycle qualification (both platforms, opt-in, not scored)
+
+Use `maven_abc_q0=1 loops=3 paired_ac=1 concurrency_trace=0` under the
+respective scenario prefix with one iteration/attempt. Use the same prepared
+D: ReFS foreground Arm 4a setup as above on Windows. Requires cached prep,
+the full pinned checkout and no other experiments. It does not run WPR,
+Instruments, a sampling gate, or a test order hook. Each round independently
+cleans offline and runs the original offline `-DskipTests package`, then a
+second Wrapper command with exactly these goals:
+
+- `paired-L1` (A): `test`.
+- `paired-L2` (B): `process-test-classes` and explicit Surefire `test@default-test`.
+- `paired-L3` (C): explicit JaCoCo `prepare-agent@default` and the same Surefire goal.
+
+B and C use versioned plugin coordinates and **no trailing `test`**. The
+minimal JFR configuration verifies JVM identity, discovery and javac activity;
+extra checks between the commands make these rounds unsuitable for timing.
+Inspect `abc-classes.tsv`/`abc-after.tsv`, `abc-classpath.tsv`, `abc-goals.txt`,
+`jvm-roles.tsv`, and each `abc-verified.txt` before comparing the application
+coverage and probes with the original references. A and B must execute the
+same eleven project goals; C must execute only the two retained goals. Do not
+interpret this as removing all Maven preparation or dependency resolution.
+
 ### Full Arm 4a policy (Windows ARM64, opt-in)
 
 Use the paired Windows settings above, including Best Performance, a foreground

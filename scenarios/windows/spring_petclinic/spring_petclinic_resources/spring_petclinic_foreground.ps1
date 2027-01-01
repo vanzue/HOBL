@@ -12,6 +12,7 @@ param(
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidateSet(0, 1)][int]$j4Q0 = 0,
     [ValidateSet(0, 1)][int]$j4Order = 0,
+    [ValidateSet(0, 1)][int]$mavenAbcQ0 = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [ValidateSet('anchor','qualify','score')][string]$h1,
@@ -24,6 +25,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($mavenAbcQ0 -and (!$pairedAC -or $loop -gt 3 -or $j4Q0 -or $j4Order -or $concurrencyTrace -or
+        $pairedPmu -or $h1 -or $threadPin -or $affinityMask -or $counterArm -or $orderArm -or $stallHost -or
+        $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
+    throw ' ERROR - Expected standalone Maven ABC qualification on prepared D: ReFS'
+}
 if (($j4Q0 -or $j4Order) -and (!$pairedAC -or ($j4Q0 -and ($j4Order -or $loop -gt 2)) -or
         $loop -gt 5 -or $concurrencyTrace -or $pairedPmu -or $h1 -or
         $threadPin -or $affinityMask -or $counterArm -or $orderArm -or $stallHost -or

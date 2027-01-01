@@ -9,11 +9,16 @@ ROUND_LABEL=${1-}
 COUNTER_ARM=${2-}
 ORDER_ARM=
 J4_ARM=
+ABC_ARM=
 case "$ROUND_LABEL" in
+    L1) ABC_ARM=A ;;
+    L2) ABC_ARM=B ;;
+    L3) ABC_ARM=C ;;
+    L*) echo ' ERROR - Invalid Maven ABC round'; exit 1 ;;
     Q1|R1|R2|R5) J4_ARM=auto ;;
     Q2|R3|R4) J4_ARM=j4 ;;
 esac
-if [ "$#" -gt 2 ]; then echo ' ERROR - Invalid arguments'; exit 1; fi
+if [ "$#" -gt 2 ] || { [ -n "$ABC_ARM" ] && [ "$#" -ne 1 ]; }; then echo ' ERROR - Invalid arguments'; exit 1; fi
 if [ -n "$COUNTER_ARM" ]; then
     case "${ROUND_LABEL}:${COUNTER_ARM}" in
         D1:bridge4|D1:bridge4-switch) ;;
@@ -161,7 +166,9 @@ save_power() {
 run_timed() {
     local phase="$1"
     shift
-    if [ -n "$J4_ARM" ]; then
+    if [ -n "$ABC_ARM" ]; then
+        JAVA_TOOL_OPTIONS="-XX:StartFlightRecording=settings=$RESOURCES/maven-abc.jfc,filename=$ROUND_DIR/$phase-%p.jfr,dumponexit=true -Xlog:jfr+startup=off" "$@"
+    elif [ -n "$J4_ARM" ]; then
         # Only the timed Maven commands and their children (Surefire and Byte Buddy) inherit this change.
         local opts="-XX:StartFlightRecording=settings=$RESOURCES/concurrency.jfc,filename=$ROUND_DIR/$phase-%p.jfr,dumponexit=true,paired=true -Xlog:jfr+startup=off"
         opts="$opts -Xlog:gc+init,gc+task,safepoint:file=$ROUND_DIR/$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
@@ -180,7 +187,7 @@ run_timed() {
 
 if [ -n "$ROUND_LABEL" ]; then
     case "$ROUND_LABEL" in
-        S[1-5]|D1|Q1|Q2|R[1-5]) ;;
+        S[1-5]|D1|Q1|Q2|R[1-5]|L[1-3]) ;;
         D[2-4]) [ -n "$ORDER_ARM" ] || exit 1 ;;
         *) log " ERROR - Invalid paired round"; exit 1 ;;
     esac
@@ -208,6 +215,14 @@ if [ -n "$ROUND_LABEL" ]; then
         fi
         trap 'pmset -g custom > "$ROUND_DIR/power-settings-end.txt"; pmset -g batt > "$ROUND_DIR/power-end.txt"' EXIT
     fi
+    if [ -n "$ABC_ARM" ]; then
+        [ -s "$RESOURCES/maven-abc.jfc" ] && [ -s "$RESOURCES/MavenAbc.java" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
+        [ "$(git rev-parse HEAD)" = 1a87d2987d2cb7bd4247859db286b068cad1c40c ] && git diff --quiet HEAD -- || exit 1
+        [ "$(git rev-parse --is-shallow-repository)" = false ] && [ "$(git rev-list --count HEAD)" = 1054 ] || exit 1
+        case "$ROUND_LABEL" in
+            L2|L3) [ -s "$LOG_DIR/paired-L$((${ROUND_LABEL#L} - 1))/abc-verified.txt" ] || exit 1 ;;
+        esac
+    fi
     if [ -n "$J4_ARM" ]; then
         [ -s "$RESOURCES/concurrency.jfc" ] && [ -z "${H1_WATCH_DIR-}" ] || exit 1
         [ "$(git rev-parse HEAD)" = 1a87d2987d2cb7bd4247859db286b068cad1c40c ] && git diff --quiet HEAD -- || exit 1
@@ -230,8 +245,13 @@ log "-- Cleaning previous build"
 # buffer and is lost on RPC timeout.
 MAVEN_CLEAN_LOG="$LOG_DIR/mac_spring_petclinic_maven_clean.log"
 log "-- Maven clean output: $MAVEN_CLEAN_LOG"
-./mvnw ${ROUND_LABEL:+-V} ${J4_ARM:+-o} -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
+./mvnw ${ROUND_LABEL:+-V} ${J4_ARM:+-o} ${ABC_ARM:+-o} -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic clean > "$MAVEN_CLEAN_LOG" 2>&1
 check_status "Maven clean"
+if [ -n "$ABC_ARM" ] && [ -e target ]; then log ' ERROR - Stale target after clean'; exit 1; fi
+
+abc_evidence() {
+    "$JAVA_HOME/bin/java" "$RESOURCES/MavenAbc.java" "$1" "$ROUND_DIR" "$BIN_DIR/m2-spring-petclinic" >> "$LOG_FILE" 2>&1 || exit 1
+}
 
 log "-- spring_petclinic build started"
 
@@ -244,17 +264,27 @@ check_status "Maven package (build)"
 parse_time_output "$LOG_DIR/mac_spring_petclinic_build_time.log" "build"
 
 log "-- spring_petclinic build ended"
+if [ -n "$ABC_ARM" ]; then abc_evidence package; fi
 
 log "-- spring_petclinic tests started"
 
 MAVEN_TEST_LOG="$LOG_DIR/mac_spring_petclinic_maven_test.log"
 log "-- Maven test output: $MAVEN_TEST_LOG"
-set --
+# Supply the complete goal vector. Appending test to a direct invocation would run tests twice.
+set -- test
 if [ -n "$ORDER_ARM" ]; then
     set -- "-Dmaven.test.additionalClasspath=$ROUND_DIR/order-classes" \
-        '-Djunit.jupiter.testclass.order.default=hobl.order.PetClinicOrder' "-Dhobl.petclinic.sequence=$ORDER_ARM"
+        '-Djunit.jupiter.testclass.order.default=hobl.order.PetClinicOrder' "-Dhobl.petclinic.sequence=$ORDER_ARM" test
+elif [ -n "$ABC_ARM" ]; then
+    surefire='org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test@default-test'
+    case "$ABC_ARM" in
+        A) set -- test ;;
+        B) set -- process-test-classes "$surefire" ;;
+        C) set -- 'org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent@default' "$surefire" ;;
+        *) exit 1 ;;
+    esac
 fi
-run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic "$@" test > "$MAVEN_TEST_LOG" 2>&1
+run_timed test /usr/bin/time -p -o "$LOG_DIR/mac_spring_petclinic_test_time.log" ./mvnw -o -Dmaven.repo.local=$BIN_DIR/m2-spring-petclinic "$@" > "$MAVEN_TEST_LOG" 2>&1
 check_status "Maven test"
 
 # Parse test phase timing
@@ -264,7 +294,8 @@ log "-- spring_petclinic tests completed"
 
 if [ -n "$ROUND_LABEL" ]; then
     save_power after
-    if [ -n "$J4_ARM" ]; then
+    if [ -n "$ABC_ARM" ]; then abc_evidence test; fi
+    if [ -n "$J4_ARM$ABC_ARM" ]; then
         pmset -g custom > "$ROUND_DIR/power-settings-end.txt" || exit 1
         cmp -s "$ROUND_DIR/power-settings.txt" "$ROUND_DIR/power-settings-end.txt" || exit 1
     fi
@@ -277,7 +308,11 @@ if [ -n "$ROUND_LABEL" ]; then
     if [ -n "$ORDER_ARM" ]; then set -- "$@" "$ORDER_ARM"; fi
     "$JAVA_HOME/bin/java" "$RESOURCES/PetClinicEvidence.java" "$@" >> "$LOG_FILE" 2>&1
     check_status "Paired evidence"
-    if [ -n "$J4_ARM" ]; then
+    if [ -n "$ABC_ARM" ]; then
+        abc_evidence verify
+        [ -s "$ROUND_DIR/abc-verified.txt" ] || exit 1
+        log "MAVEN ABC VERIFIED $ROUND_LABEL $ABC_ARM"
+    elif [ -n "$J4_ARM" ]; then
         [ -s "$ROUND_DIR/j4-verified.txt" ] || exit 1
         log "J4 VERIFIED $ROUND_LABEL $J4_ARM"
     elif [ -n "$ORDER_ARM" ]; then

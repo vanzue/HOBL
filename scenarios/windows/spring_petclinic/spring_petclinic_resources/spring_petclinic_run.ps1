@@ -12,6 +12,7 @@ param(
     [ValidateSet(0, 1)][int]$pairedPmu = 0,
     [ValidateSet(0, 1)][int]$j4Q0 = 0,
     [ValidateSet(0, 1)][int]$j4Order = 0,
+    [ValidateSet(0, 1)][int]$mavenAbcQ0 = 0,
     [ValidatePattern('^$|^0[xX][0-9a-fA-F]{1,16}$')][string]$affinityMask = "",
     [ValidatePattern('^$|^\d{1,2}:0[xX][0-9a-fA-F]{1,16}$')][string]$threadPin = "",
     [switch]$h1Anchor,
@@ -23,6 +24,11 @@ param(
     [object]$foregroundMonitor
 )
 
+if ($mavenAbcQ0 -and ($pairedRound -notin 1,2,3 -or $j4Q0 -or $j4Order -or $traceRun -or $pairedPmu -or
+        $h1Anchor -or $counterArm -or $orderArm -or $stallHost -or $affinityMask -or $threadPin -or
+        $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
+    throw ' ERROR - Expected standalone Maven ABC qualification on prepared D: ReFS'
+}
 if (($j4Q0 -or $j4Order) -and (!$pairedRound -or ($j4Q0 -and ($j4Order -or $pairedRound -gt 2)) -or
         $traceRun -or $pairedPmu -or $h1Anchor -or $counterArm -or
         $orderArm -or $stallHost -or $affinityMask -or $threadPin -or $workspaceDrive -ne 'D' -or $expectedFileSystem -ne 'ReFS')) {
@@ -112,12 +118,12 @@ if ($pairedRound) {
     foreach ($name in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'MAVEN_OPTS', 'MAVEN_ARGS', 'MAVEN_EXT_CLASS_PATH') {
         if ([Environment]::GetEnvironmentVariable($name)) { throw " ERROR - Unexpected JVM/Maven override: $name" }
     }
-    $label = if ($j4Order) { "R$pairedRound" } elseif ($j4Q0) { "Q$pairedRound" } elseif ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
+    $label = if ($mavenAbcQ0) { "L$pairedRound" } elseif ($j4Order) { "R$pairedRound" } elseif ($j4Q0) { "Q$pairedRound" } elseif ($counterArm) { "D$pairedRound" } elseif ($traceRun) { 'D1' } else { "S$pairedRound" }
     $pairedDir = Join-Path "$scriptDrive\hobl_data" "paired-$label"
     New-Item -ItemType Directory -Path $pairedDir | Out-Null
 }
 
-$captureJvm = $traceRun -or $j4Q0 -or $j4Order
+$captureJvm = $traceRun -or $j4Q0 -or $j4Order -or $mavenAbcQ0
 if ($captureJvm) {
     if ($pairedRound) {
         $traceDir = $pairedDir
@@ -125,7 +131,7 @@ if ($captureJvm) {
         $traceDir = Join-Path "$scriptDrive\hobl_data" "concurrency-$traceRun"
         New-Item -ItemType Directory -Path $traceDir -ErrorAction Stop | Out-Null
     }
-    $settings = Join-Path $PSScriptRoot 'concurrency.jfc'
+    $settings = Join-Path $PSScriptRoot $(if ($mavenAbcQ0) { 'maven-abc.jfc' } else { 'concurrency.jfc' })
     if (!(Test-Path -LiteralPath $settings -PathType Leaf)) { throw " ERROR - Missing $settings" }
     $phaseLog = [Collections.Generic.List[string]]::new()
     $phaseLog.Add('marker,runner_pid,utc,qpc,qpc_frequency')
@@ -179,6 +185,10 @@ function Confirm-PairedCounters([string]$Boundary) {
 function Set-PhaseRecording([string]$phase) {
     # JAVA_TOOL_OPTIONS reaches both Maven and the Surefire JVM; %p is the JVM PID.
     $jfr = "-XX:StartFlightRecording=settings=$settings,filename=$traceDir\$phase-%p.jfr,dumponexit=true"
+    if ($mavenAbcQ0) {
+        $env:JAVA_TOOL_OPTIONS = "$baseOptions `"$jfr`" -Xlog:jfr+startup=off".Trim()
+        return
+    }
     if ($pairedRound) { $jfr += ',paired=true' }
     $gc = "-Xlog:gc+init,gc+task,safepoint:file=$traceDir\$phase-%p.log:utc,uptimenanos,pid,tid,level,tags:filecount=0"
     $env:JAVA_TOOL_OPTIONS = "$baseOptions `"$jfr`" -Xlog:jfr+startup=off `"$gc`"".Trim()
@@ -271,15 +281,23 @@ if ($pairedRound) {
     Add-Type -AssemblyName System.Windows.Forms
     Save-PairedPower 'before'
     $cleanOptions = @('-V')
-    if ($j4Q0 -or $j4Order) {
+    if ($j4Q0 -or $j4Order -or $mavenAbcQ0) {
         $cleanOptions += '-o'
-        if ((git rev-parse HEAD) -cne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Wrong J4 application revision' }
+        if ((git rev-parse HEAD) -cne '1a87d2987d2cb7bd4247859db286b068cad1c40c') { throw ' ERROR - Wrong application revision' }
         git diff --quiet HEAD --
-        if ($LASTEXITCODE) { throw ' ERROR - Modified J4 application' }
+        if ($LASTEXITCODE) { throw ' ERROR - Modified application' }
+        if ($mavenAbcQ0) {
+            if ((git rev-parse --is-shallow-repository) -cne 'false' -or (git rev-list --count HEAD) -cne '1054' -or
+                !(Test-Path -LiteralPath "$PSScriptRoot\MavenAbc.java" -PathType Leaf)) {
+                throw ' ERROR - Maven ABC requires the prepared full Git history and evidence helper'
+            }
+            $env:MAVEN_SKIP_RC = '1'
+        }
         if ($pairedRound -gt 1) {
             $previous = "$($label[0])$($pairedRound - 1)"
-            if (!(Test-Path -LiteralPath "$scriptDrive\hobl_data\paired-$previous\j4-verified.txt" -PathType Leaf)) {
-                throw " ERROR - Missing previous J4 receipt: $previous"
+            $proofFile = if ($mavenAbcQ0) { 'abc-verified.txt' } else { 'j4-verified.txt' }
+            if (!(Test-Path -LiteralPath "$scriptDrive\hobl_data\paired-$previous\$proofFile" -PathType Leaf)) {
+                throw " ERROR - Missing previous qualification receipt: $previous"
             }
         }
     }
@@ -312,6 +330,25 @@ $mavenCleanLog = "$scriptDrive\hobl_data\spring_petclinic_maven_clean_$($logSuff
 .\mvnw.cmd @cleanOptions "-Dmaven.repo.local=$repo" clean *> $mavenCleanLog
 check($lastexitcode)
 "-- spring_petclinic clean completed" | log
+if ($mavenAbcQ0 -and (Test-Path -LiteralPath 'target')) { throw ' ERROR - Stale target after clean' }
+
+# No free-form goals. In particular, B and C must not append the test lifecycle.
+$testGoals = @($orderOptions) + 'test'
+if ($mavenAbcQ0) {
+    $abcArm = 'ABC'.Substring($pairedRound - 1, 1)
+    $surefire = 'org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test@default-test'
+    switch ($abcArm) {
+        'A' { $testGoals = @('test') }
+        'B' { $testGoals = @('process-test-classes', $surefire) }
+        'C' { $testGoals = @('org.jacoco:jacoco-maven-plugin:0.8.16:prepare-agent@default', $surefire) }
+        default { throw ' ERROR - Unexpected Maven ABC arm' }
+    }
+}
+
+function Confirm-MavenAbc([string]$stage) {
+    & "$javaHome\bin\java.exe" "$PSScriptRoot\MavenAbc.java" $stage $pairedDir $repo 2>&1 | log
+    if ($LASTEXITCODE) { throw " ERROR - Maven ABC evidence failed: $stage $label" }
+}
 
 # ============================================================================
 # Build phase (timed)
@@ -500,6 +537,10 @@ try {
     $buildTime = [math]::Round($buildDuration.TotalSeconds, 2)
     "-- spring_petclinic build completed in ${buildTime}s" | log
     Write-RunPhaseMarker "phase.run_build.end"
+    if ($mavenAbcQ0) {
+        $env:JAVA_TOOL_OPTIONS = $origJavaToolOptions
+        Confirm-MavenAbc package
+    }
     # The test-parent envelope also surrounds the entire Surefire JVM. No agent in either process.
     if ($counterArm) { Confirm-PairedCounters 'between' }
 
@@ -514,7 +555,7 @@ try {
     $mavenTestLog = "$scriptDrive\hobl_data\spring_petclinic_maven_test_$($logSuffix.ToLower()).log"
     "-- Maven test output: $mavenTestLog" | log
     $testDuration = Measure-Command {
-        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" @orderOptions test *> $mavenTestLog
+        .\mvnw.cmd -o "-Dmaven.repo.local=$repo" @testGoals *> $mavenTestLog
     }
     if ($LASTEXITCODE -ne 0) {
         " ERROR - Offline test failed. See $mavenTestLog for Maven output. Ensure prep completed online and populated $repo" | log
@@ -597,6 +638,7 @@ if ($pairedRound) {
     Copy-Item -LiteralPath $mavenCleanLog -Destination "$pairedDir\maven-clean.log"
     Copy-Item -LiteralPath $mavenBuildLog -Destination "$pairedDir\maven-package.log"
     Copy-Item -LiteralPath $mavenTestLog -Destination "$pairedDir\maven-test.log"
+    if ($mavenAbcQ0) { Confirm-MavenAbc test }
     # The POM runs report at prepare-package, before the separate test JVM writes jacoco.exec.
     .\mvnw.cmd -o "-Dmaven.repo.local=$repo" 'org.jacoco:jacoco-maven-plugin:0.8.16:report' *> "$pairedDir\jacoco-report.log"
     if ($LASTEXITCODE) { throw " ERROR - Failed to generate offline coverage in $pairedDir" }
@@ -604,6 +646,11 @@ if ($pairedRound) {
     if ($orderArm) { $evidenceArgs += $orderArm }
     & "$javaHome\bin\java.exe" "$PSScriptRoot\PetClinicEvidence.java" @evidenceArgs 2>&1 | log
     if ($LASTEXITCODE) { throw " ERROR - Invalid paired evidence in $pairedDir" }
+    if ($mavenAbcQ0) {
+        Confirm-MavenAbc verify
+        if (!(Test-Path -LiteralPath "$pairedDir\abc-verified.txt" -PathType Leaf)) { throw ' ERROR - Missing ABC proof' }
+        Write-Host "MAVEN ABC VERIFIED $label $abcArm"
+    }
     if ($j4Q0 -or $j4Order) {
         if (!(Test-Path -LiteralPath "$pairedDir\j4-verified.txt" -PathType Leaf)) { throw ' ERROR - Missing J4 proof' }
         Write-Host "J4 VERIFIED $label $j4Arm"
